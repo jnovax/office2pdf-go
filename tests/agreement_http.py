@@ -1,6 +1,8 @@
 """Run against a local API, using curl and Poppler's pdftotext."""
 import subprocess
 import sys
+import json
+from collections import defaultdict
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -55,4 +57,27 @@ for page_index, label, expected_x, expected_y in [
 for page_words in words:
     assert any(word.text == "KH" for word in page_words), "Missing running header"
 assert any("luatsuhanhchinh.vn" in (word.text or "") for word in words[1]), "Missing hyperlink text"
-print("OK: layout landmarks, headers, hyperlink, fee table and signatures")
+
+# Compare every extracted word to the reference on the same page. Reading order
+# differs around the fee table, so match repeated words by their closest position.
+reference = json.loads((root / "tests/fixtures/agreement-reference-words.json").read_text())
+assert len(reference["pages"]) == len(words), "Reference page count differs"
+for page_index, (page_words, expected_words) in enumerate(zip(words, reference["pages"])):
+    candidates = defaultdict(list)
+    for word in page_words:
+        candidates[word.text].append(word)
+    for text, x_min, y_min, x_max, y_max in expected_words:
+        assert candidates[text], f"{text!r} missing on page {page_index + 1}"
+        expected = (x_min, y_min, x_max, y_max)
+        attrs = ("xMin", "yMin", "xMax", "yMax")
+        word = min(candidates[text], key=lambda w: sum(
+            (float(w.attrib[attr]) - value) ** 2 for attr, value in zip(attrs[:2], expected[:2])
+        ))
+        candidates[text].remove(word)
+        for attr, value, tolerance in zip(attrs, expected, (2.0, 1.5, 2.0, 4.0)):
+            actual = float(word.attrib[attr])
+            assert abs(actual - value) < tolerance, (
+                f"page {page_index + 1} {text!r} {attr}: {actual:.2f}, expected {value:.2f}"
+            )
+    assert not any(candidates.values()), f"Unexpected words on page {page_index + 1}"
+print("OK: all reference words and layout landmarks, headers, hyperlink, fee table and signatures")

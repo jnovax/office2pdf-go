@@ -58,6 +58,257 @@ func TestConvertDOCXWithInlineImage(t *testing.T) {
 	}
 }
 
+func TestConvertDOCXWithAlternateContentImage(t *testing.T) {
+	var input bytes.Buffer
+	zw := zip.NewWriter(&input)
+	files := map[string][]byte{
+		"word/document.xml":            []byte(`<document><body><p><r><t>Before</t><AlternateContent><Choice><drawing><inline><extent cx="914400" cy="457200"/><graphic><blip embed="rId1"/></graphic></inline></drawing></Choice><Fallback><pict><shape><imagedata id="rId1"/></shape></pict></Fallback></AlternateContent><t>After</t></r></p></body></document>`),
+		"word/_rels/document.xml.rels": []byte(`<Relationships><Relationship Id="rId1" Target="media/image1.png"/></Relationships>`),
+		"word/media/image1.png":        {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130},
+	}
+	for name, data := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pdf, err := (goEngine{}).Convert(context.Background(), "image.docx", input.Bytes(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := bytes.Count(pdf, []byte("/Subtype /Image")); n != 1 {
+		t.Fatalf("expected one embedded image, got %d", n)
+	}
+}
+
+func TestConvertDOCXWithVMLImage(t *testing.T) {
+	var input bytes.Buffer
+	zw := zip.NewWriter(&input)
+	files := map[string][]byte{
+		"word/document.xml":            []byte(`<document><body><p><r><t>Anchor</t><pict><shape style="width:1in;height:36pt"><imagedata id="rId1" cropleft="16384f" cropright="25%"/></shape></pict></r></p></body></document>`),
+		"word/_rels/document.xml.rels": []byte(`<Relationships><Relationship Id="rId1" Target="media/image1.png"/></Relationships>`),
+		"word/media/image1.png":        {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130},
+	}
+	for name, data := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pdf, err := (goEngine{}).Convert(context.Background(), "vml.docx", input.Bytes(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := bytes.Count(pdf, []byte("/Subtype /Image")); n != 1 {
+		t.Fatalf("expected one VML image, got %d", n)
+	}
+	if !bytes.Contains(pdfTextStreams(t, pdf), []byte("144.00000 0 0 36.00000")) {
+		t.Fatal("VML crop was not applied")
+	}
+}
+
+func TestDrawingMLCropClipsAndScalesInlineImage(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><drawing><inline><extent cx="635000" cy="317500"/><graphic><blip embed="logo"/><srcRect l="25000" r="25000"/></graphic></inline></drawing></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130}
+	for i := range p.Runs {
+		if p.Runs[i].ImageID == "logo" {
+			p.Runs[i].ImageData, p.Runs[i].ImageType = png, "PNG"
+		}
+	}
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte("50.00 -25.00 re W n")) || !bytes.Contains(stream, []byte("100.00000 0 0 25.00000")) {
+		t.Fatalf("expected cropped viewport and scaled image: %s", stream)
+	}
+}
+
+func TestDrawingMLHorizontalFlipIsRendered(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><drawing><inline><extent cx="635000" cy="317500"/><graphic><blip embed="logo"/><spPr><xfrm flipH="1"/></spPr></graphic></inline></drawing></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130}
+	for i := range p.Runs {
+		if p.Runs[i].ImageID == "logo" {
+			p.Runs[i].ImageData, p.Runs[i].ImageType = png, "PNG"
+		}
+	}
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(pdfTextStreams(t, pdf), []byte("-1.00000 0.00000 0.00000 1.00000")) {
+		t.Fatal("horizontal image flip missing")
+	}
+}
+
+func TestDrawingMLImageRotationIsRendered(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><drawing><inline><extent cx="635000" cy="317500"/><graphic><blip embed="logo"/><spPr><xfrm rot="5400000"/></spPr></graphic></inline></drawing></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130}
+	for i := range p.Runs {
+		if p.Runs[i].ImageID == "logo" {
+			p.Runs[i].ImageData, p.Runs[i].ImageType = png, "PNG"
+		}
+	}
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(pdfTextStreams(t, pdf), []byte("0.00000 -1.00000 1.00000 0.00000")) {
+		t.Fatal("clockwise rotation missing")
+	}
+}
+
+func TestInlineRotatedImageReservesRotatedBounds(t *testing.T) {
+	r, err := newRenderer(context.Background(), docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := docParagraph{Runs: []docRun{{ImageID: "image", ImageData: []byte{1}, ImageType: "PNG", ImageWidth: 50, ImageHeight: 25, ImageRotation: 90}}}
+	lines := r.lines(p, 200)
+	if len(lines) != 1 || math.Abs(lines[0].width-25) > 0.01 || math.Abs(lines[0].height-50) > 0.01 {
+		t.Fatalf("rotated image bounds not reserved: %+v", lines)
+	}
+}
+
+func TestDrawingMLCropWithFlipUsesCorrectSourceSide(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><drawing><inline><extent cx="635000" cy="317500"/><graphic><blip embed="logo"/><srcRect l="25000" r="10000"/><spPr><xfrm flipH="1"/></spPr></graphic></inline></drawing></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130}
+	for i := range p.Runs {
+		if p.Runs[i].ImageID == "logo" {
+			p.Runs[i].ImageData, p.Runs[i].ImageType = png, "PNG"
+		}
+	}
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	match := regexp.MustCompile(`76\.92308 0 0 25\.00000 ([0-9.]+) [0-9.]+ cm`).FindSubmatch(stream)
+	if len(match) != 2 {
+		t.Fatalf("scaled image missing: %s", stream)
+	}
+	x, _ := strconv.ParseFloat(string(match[1]), 64)
+	if math.Abs(x-51.29469) > 0.02 {
+		t.Fatalf("crop uses wrong source side: image x %.5f", x)
+	}
+}
+
+func TestDrawingMLVerticalFlipKeepsCropPosition(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><drawing><inline><extent cx="635000" cy="317500"/><graphic><blip embed="logo"/><srcRect t="10000" b="20000"/><spPr><xfrm flipV="1"/></spPr></graphic></inline></drawing></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130}
+	for i := range p.Runs {
+		if p.Runs[i].ImageID == "logo" {
+			p.Runs[i].ImageData, p.Runs[i].ImageType = png, "PNG"
+		}
+	}
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte("50.00000 0 0 35.71429 58.98700 197.85714 cm")) {
+		t.Fatalf("vertical crop offset differs: %s", stream)
+	}
+}
+
+func TestVMLImageBorderUsesShapeStroke(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><shape style="width:50pt;height:25pt" strokecolor="#FF0000" strokeweight="2pt"><imagedata id="logo"/></shape></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130}
+	for i := range p.Runs {
+		if p.Runs[i].ImageID == "logo" {
+			p.Runs[i].ImageData, p.Runs[i].ImageType = png, "PNG"
+		}
+	}
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte("1.000 0.000 0.000 RG")) || !bytes.Contains(stream, []byte("2.00 w")) || !bytes.Contains(stream, []byte(" re S")) {
+		t.Fatalf("image stroke missing: %s", stream)
+	}
+}
+
+func TestVMLImagePageAnchorUsesPageCoordinates(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><shape style="position:absolute;margin-left:100pt;margin-top:80pt;width:50pt;height:25pt;mso-position-horizontal-relative:page;mso-position-vertical-relative:page;z-index:-1" stroked="f"><imagedata id="logo"/></shape></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130}
+	for i := range p.Runs {
+		if p.Runs[i].ImageID == "logo" {
+			p.Runs[i].ImageData, p.Runs[i].ImageType = png, "PNG"
+		}
+	}
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte("50.00000 0 0 25.00000 100.00000 145.00000 cm")) {
+		t.Fatalf("image not positioned relative to page: %s", stream)
+	}
+}
+
+func TestDrawingMLCropAppliesToFloatingImage(t *testing.T) {
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130}
+	p := docParagraph{Runs: []docRun{{Text: "Anchor"}, {ImageID: "logo", ImageData: png, ImageType: "PNG", ImageWidth: 50, ImageHeight: 25, ImageCrop: [4]int{25000, 0, 25000, 0}, Anchor: &imageAnchor{RelativeH: "page", RelativeV: "page", OffsetX: 100, OffsetY: 100, Wrap: "none"}}}}
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte("50.00 -25.00 re W n")) || !bytes.Contains(stream, []byte("100.00000 0 0 25.00000")) {
+		t.Fatalf("floating crop missing: %s", stream)
+	}
+}
+
 func TestUnsupportedSupplementaryUnicodeReturnsError(t *testing.T) {
 	var input bytes.Buffer
 	zw := zip.NewWriter(&input)
@@ -164,6 +415,173 @@ func TestLongTableRowSpansPages(t *testing.T) {
 
 }
 
+func TestTableHeaderRowsRepeatOnContinuationPages(t *testing.T) {
+	paragraph := func(s string) docParagraph { return docParagraph{Runs: []docRun{{Text: s, Size: 24}}} }
+	cell := func(s string) docCell { return docCell{Span: 1, Width: 3000, Paragraphs: []docParagraph{paragraph(s)}} }
+	table := docTable{Grid: []int{3000}, Borders: true, Rows: []docRow{
+		{RepeatHeader: true, Cells: []docCell{cell("HeaderOne")}},
+		{RepeatHeader: true, Cells: []docCell{cell("HeaderTwo")}},
+	}}
+	for i := 0; i < 20; i++ {
+		table.Rows = append(table.Rows, docRow{Cells: []docCell{cell(fmt.Sprintf("Body%02d", i))}})
+	}
+	table.Rows[4].RepeatHeader = true // A non-leading header flag must not repeat.
+	d := docDocument{PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Table: &table}}}
+	pdf, err := renderDOCX(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1))
+	if pages < 2 {
+		t.Fatalf("expected multiple pages, got %d", pages)
+	}
+	stream := pdfTextStreams(t, pdf)
+	encode := func(s string) []byte {
+		var b []byte
+		for _, ch := range s {
+			b = append(b, 0, byte(ch))
+		}
+		return b
+	}
+	for _, name := range []string{"HeaderOne", "HeaderTwo"} {
+		if n := bytes.Count(stream, encode(name)); n != pages {
+			t.Errorf("%s appears %d times across %d pages", name, n, pages)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		if n := bytes.Count(stream, encode(fmt.Sprintf("Body%02d", i))); n != 1 {
+			t.Errorf("body row %d appears %d times", i, n)
+		}
+	}
+}
+
+func TestMergedTableHeaderRepeatsOnContinuationPages(t *testing.T) {
+	cell := func(s string) docCell {
+		return docCell{Span: 1, Width: 2500, Paragraphs: []docParagraph{{Runs: []docRun{{Text: s, Size: 24}}}}}
+	}
+	merged, continuation := cell("MergedHeader"), cell("")
+	merged.VMerge, merged.VerticalAlign, continuation.VMerge = "restart", "center", "continue"
+	table := docTable{Grid: []int{2500, 2500}, Borders: true, Rows: []docRow{
+		{RepeatHeader: true, Cells: []docCell{merged, cell("FirstHeader")}},
+		{RepeatHeader: true, Cells: []docCell{continuation, cell("SecondHeader")}},
+	}}
+	for i := 0; i < 20; i++ {
+		table.Rows = append(table.Rows, docRow{Cells: []docCell{cell(fmt.Sprintf("Body%02d", i)), cell("Value")}})
+	}
+	d := docDocument{PageWidth: 6000, PageHeight: 4000, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Table: &table}}}
+	pdf, err := renderDOCX(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1))
+	for _, name := range []string{"MergedHeader", "FirstHeader", "SecondHeader"} {
+		var encoded []byte
+		for _, ch := range name {
+			encoded = append(encoded, 0, byte(ch))
+		}
+		if got := bytes.Count(pdfTextStreams(t, pdf), encoded); got != pages || pages < 2 {
+			t.Errorf("%s appears %d times across %d pages", name, got, pages)
+		}
+	}
+}
+
+func TestTableHeaderMergeExtendingIntoBodyDoesNotRepeat(t *testing.T) {
+	cell := func(s string) docCell {
+		return docCell{Span: 1, Width: 2500, Paragraphs: []docParagraph{{Runs: []docRun{{Text: s, Size: 24}}}}}
+	}
+	start, continuation := cell("MergedHeader"), cell("")
+	start.VMerge, continuation.VMerge = "restart", "continue"
+	table := docTable{Grid: []int{2500, 2500}, Rows: []docRow{
+		{RepeatHeader: true, Cells: []docCell{start, cell("Header")}},
+		{Cells: []docCell{continuation, cell("Body")}},
+	}}
+	for i := 0; i < 20; i++ {
+		table.Rows = append(table.Rows, docRow{Cells: []docCell{cell(fmt.Sprintf("Row%02d", i)), cell("Value")}})
+	}
+	d := docDocument{PageWidth: 6000, PageHeight: 4000, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Table: &table}}}
+	pdf, err := renderDOCX(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1)); pages < 2 {
+		t.Fatalf("expected multiple pages, got %d", pages)
+	}
+	var encoded []byte
+	for _, ch := range "MergedHeader" {
+		encoded = append(encoded, 0, byte(ch))
+	}
+	if got := bytes.Count(pdfTextStreams(t, pdf), encoded); got != 1 {
+		t.Fatalf("merged content appears %d times, want 1", got)
+	}
+}
+
+func TestHeaderRowsRepeatWhenBodyRowSplits(t *testing.T) {
+	header := docCell{Span: 1, Width: 3000, Paragraphs: []docParagraph{{Runs: []docRun{{Text: "RepeatedHeader", Size: 24}}}}}
+	var paragraphs []docParagraph
+	for i := 0; i < 30; i++ {
+		paragraphs = append(paragraphs, docParagraph{Runs: []docRun{{Text: fmt.Sprintf("LongLine%02d", i), Size: 24}}})
+	}
+	body := docCell{Span: 1, Width: 3000, Paragraphs: paragraphs}
+	table := docTable{Grid: []int{3000}, Rows: []docRow{{RepeatHeader: true, Cells: []docCell{header}}, {Cells: []docCell{body}}}}
+	d := docDocument{PageWidth: 4000, PageHeight: 4000, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Table: &table}}}
+	pdf, err := renderDOCX(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1))
+	stream := pdfTextStreams(t, pdf)
+	var encoded []byte
+	for _, ch := range "RepeatedHeader" {
+		encoded = append(encoded, 0, byte(ch))
+	}
+	if n := bytes.Count(stream, encoded); n != pages || pages < 3 {
+		t.Fatalf("header count %d for %d pages", n, pages)
+	}
+	for i := 0; i < 30; i++ {
+		encoded = nil
+		for _, ch := range fmt.Sprintf("LongLine%02d", i) {
+			encoded = append(encoded, 0, byte(ch))
+		}
+		if n := bytes.Count(stream, encoded); n != 1 {
+			t.Errorf("line %d appears %d times", i, n)
+		}
+	}
+}
+
+func TestTallTableHeaderDoesNotCreateHeaderOnlyLoop(t *testing.T) {
+	header := docCell{Span: 1, Width: 3000, Paragraphs: []docParagraph{{Runs: []docRun{{Text: "TallHeader", Size: 24}}}}}
+	body := docCell{Span: 1, Width: 3000, Paragraphs: []docParagraph{{Runs: []docRun{{Text: "X", Size: 140}}}}}
+	table := docTable{Grid: []int{3000}, Rows: []docRow{{RepeatHeader: true, Height: 2000, HeightRule: "exact", Cells: []docCell{header}}, {Cells: []docCell{body}}}}
+	d := docDocument{PageWidth: 4000, PageHeight: 4000, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Table: &table}}}
+	pdf, err := renderDOCX(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1)); pages != 2 {
+		t.Fatalf("expected two pages without header-only loops, got %d", pages)
+	}
+}
+
+func TestTableHeaderRepeatsAfterFullPageBeforeTallRow(t *testing.T) {
+	cell := func(s string) docCell {
+		return docCell{Span: 1, Width: 3000, Paragraphs: []docParagraph{{Runs: []docRun{{Text: s, Size: 24}}}}}
+	}
+	table := docTable{Grid: []int{3000}, Rows: []docRow{{RepeatHeader: true, Height: 400, HeightRule: "exact", Cells: []docCell{cell("Header")}}}}
+	for i := 0; i < 4; i++ {
+		table.Rows = append(table.Rows, docRow{Height: 1400, HeightRule: "exact", Cells: []docCell{cell("Body")}})
+	}
+	table.Rows = append(table.Rows, docRow{Height: 4000, HeightRule: "exact", Cells: []docCell{cell("Tall")}})
+	d := docDocument{PageWidth: 4000, PageHeight: 4000, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Table: &table}}}
+	pdf, err := renderDOCX(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1))
+	if n := bytes.Count(pdfTextStreams(t, pdf), []byte{0, 'H', 0, 'e', 0, 'a', 0, 'd', 0, 'e', 0, 'r'}); n != pages {
+		t.Fatalf("header count %d for %d pages", n, pages)
+	}
+}
+
 func TestRunningHeaderPageAndTotalFields(t *testing.T) {
 	header := docParagraph{Runs: []docRun{{Text: "Page "}, {Text: "1", PageNumber: true}, {Text: " of "}, {Text: "99", TotalPages: true}}}
 	doc := docDocument{PageWidth: 11906, PageHeight: 16838, MarginLeft: 1440, MarginRight: 1440, MarginTop: 1440, MarginBottom: 1440, HeaderDistance: 720, Header: []docParagraph{header}, Blocks: []docBlock{
@@ -183,6 +601,425 @@ func TestRunningHeaderPageAndTotalFields(t *testing.T) {
 	}
 }
 
+func TestFirstEvenAndDefaultPageHeaders(t *testing.T) {
+	p := func(s string) docParagraph { return docParagraph{Runs: []docRun{{Text: s}}} }
+	sec := docSection{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, TitlePage: true, Header: []docParagraph{p("DefaultHeader")}, FirstHeader: []docParagraph{p("FirstHeader")}, EvenHeader: []docParagraph{p("EvenHeader")}, Footer: []docParagraph{p("DefaultFooter")}, FirstFooter: []docParagraph{p("FirstFooter")}, EvenFooter: []docParagraph{p("EvenFooter")}}
+	doc := docDocument{Sections: []docSection{sec}, PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Header: sec.Header, Footer: sec.Footer, EvenAndOddHeaders: true}
+	for i := 0; i < 3; i++ {
+		q := p(fmt.Sprintf("Body%d", i))
+		q.PageBreakBefore = i > 0
+		doc.Blocks = append(doc.Blocks, docBlock{Paragraph: &q})
+	}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	for _, name := range []string{"FirstHeader", "EvenHeader", "DefaultHeader", "FirstFooter", "EvenFooter", "DefaultFooter"} {
+		var encoded []byte
+		for _, ch := range name {
+			encoded = append(encoded, 0, byte(ch))
+		}
+		if n := bytes.Count(stream, encoded); n != 1 {
+			t.Errorf("%s appears %d times", name, n)
+		}
+	}
+}
+
+func TestDOCXFirstAndEvenHeadersThroughConverter(t *testing.T) {
+	var input bytes.Buffer
+	z := zip.NewWriter(&input)
+	files := map[string]string{
+		"word/document.xml":            `<document><body><p><r><t>One</t></r></p><p><pPr><pageBreakBefore/></pPr><r><t>Two</t></r></p><p><pPr><pageBreakBefore/></pPr><r><t>Three</t></r></p><sectPr><headerReference type="default" id="d"/><headerReference type="first" id="f"/><headerReference type="even" id="e"/><titlePg/></sectPr></body></document>`,
+		"word/settings.xml":            `<settings><evenAndOddHeaders/></settings>`,
+		"word/_rels/document.xml.rels": `<Relationships><Relationship Id="d" Target="header1.xml"/><Relationship Id="f" Target="header2.xml"/><Relationship Id="e" Target="header3.xml"/></Relationships>`,
+		"word/header1.xml":             `<hdr><p><r><t>DefaultHeader</t></r></p></hdr>`,
+		"word/header2.xml":             `<hdr><p><r><t>FirstHeader</t></r></p></hdr>`,
+		"word/header3.xml":             `<hdr><p><r><t>EvenHeader</t></r></p></hdr>`,
+	}
+	for name, data := range files {
+		w, err := z.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pdf, err := (goEngine{}).Convert(context.Background(), "headers.docx", input.Bytes(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	for _, name := range []string{"FirstHeader", "EvenHeader", "DefaultHeader"} {
+		var encoded []byte
+		for _, ch := range name {
+			encoded = append(encoded, 0, byte(ch))
+		}
+		if n := bytes.Count(stream, encoded); n != 1 {
+			t.Errorf("%s appears %d times", name, n)
+		}
+	}
+}
+
+func TestHeaderTablePreservesCellsAndShading(t *testing.T) {
+	var input bytes.Buffer
+	z := zip.NewWriter(&input)
+	files := map[string]string{
+		"word/document.xml":            `<document><body><p><r><t>Body</t></r></p><sectPr><headerReference type="default" id="h"/></sectPr></body></document>`,
+		"word/_rels/document.xml.rels": `<Relationships><Relationship Id="h" Target="header1.xml"/></Relationships>`,
+		"word/header1.xml":             `<hdr><tbl><tblGrid><gridCol w="2000"/><gridCol w="2000"/></tblGrid><tr><tc><tcPr><shd fill="D6EAF8"/></tcPr><p><r><t>Left</t></r></p></tc><tc><p><r><t>Right</t></r></p></tc></tr></tbl></hdr>`,
+	}
+	for name, data := range files {
+		w, err := z.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pdf, err := (goEngine{}).Convert(context.Background(), "header-table.docx", input.Bytes(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte("0.839 0.918 0.973 rg")) {
+		t.Fatal("table cell shading missing from header")
+	}
+	match := regexp.MustCompile(`BT ([0-9.]+) [0-9.]+ Td \(\x00R\x00i\x00g\x00h\x00t\) Tj`).FindSubmatch(stream)
+	if len(match) != 2 {
+		t.Fatal("right header cell missing")
+	}
+	x, _ := strconv.ParseFloat(string(match[1]), 64)
+	if x < 150 {
+		t.Fatalf("right cell not positioned as a table: x=%.2f", x)
+	}
+}
+
+func TestFooterTableAnchorsAtFooterDistance(t *testing.T) {
+	cell := func(s string) docCell {
+		return docCell{Span: 1, Width: 2000, Paragraphs: []docParagraph{{Runs: []docRun{{Text: s, Size: 24}}}}}
+	}
+	table := docTable{Grid: []int{2000, 2000}, Rows: []docRow{{Cells: []docCell{cell("Left"), cell("Right")}}}}
+	sec := docSection{PageWidth: 6000, PageHeight: 6000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, FooterDistance: 600, FooterBlocks: []docBlock{{Table: &table}}}
+	p := docParagraph{Runs: []docRun{{Text: "Body"}}}
+	doc := docDocument{Sections: []docSection{sec}, PageWidth: 6000, PageHeight: 6000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, FooterDistance: 600, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	match := regexp.MustCompile(`BT ([0-9.]+) ([0-9.]+) Td \(\x00R\x00i\x00g\x00h\x00t\) Tj`).FindSubmatch(stream)
+	if len(match) != 3 {
+		t.Fatalf("footer right cell missing: %q", stream)
+	}
+	x, _ := strconv.ParseFloat(string(match[1]), 64)
+	y, _ := strconv.ParseFloat(string(match[2]), 64)
+	if x < 100 || y < 25 || y > 50 {
+		t.Fatalf("footer cell position x=%.2f y=%.2f", x, y)
+	}
+}
+
+func TestHeaderTableImageUsesHeaderRelationships(t *testing.T) {
+	var input bytes.Buffer
+	z := zip.NewWriter(&input)
+	files := map[string][]byte{
+		"word/document.xml":            []byte(`<document><body><p><r><t>Body</t></r></p><sectPr><headerReference type="default" id="h"/></sectPr></body></document>`),
+		"word/_rels/document.xml.rels": []byte(`<Relationships><Relationship Id="h" Target="header1.xml"/></Relationships>`),
+		"word/header1.xml":             []byte(`<hdr><tbl><tblGrid><gridCol w="2000"/></tblGrid><tr><tc><p><r><drawing><inline><extent cx="254000" cy="127000"/><blip embed="logo"/></inline></drawing></r></p></tc></tr></tbl></hdr>`),
+		"word/_rels/header1.xml.rels":  []byte(`<Relationships><Relationship Id="logo" Target="media/logo.png"/></Relationships>`),
+		"word/media/logo.png":          {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130},
+	}
+	for name, data := range files {
+		w, err := z.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pdf, err := (goEngine{}).Convert(context.Background(), "header-image.docx", input.Bytes(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(pdf, []byte("/Subtype /Image")) {
+		t.Fatal("header table image missing")
+	}
+}
+
+func TestEvenHeaderUsesRestartedPageNumberParity(t *testing.T) {
+	sec := docSection{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, HasPageStart: true, PageStart: 2, Header: []docParagraph{{Runs: []docRun{{Text: "OddHeader"}}}}, EvenHeader: []docParagraph{{Runs: []docRun{{Text: "EvenHeader"}}}}}
+	p := docParagraph{Runs: []docRun{{Text: "Body"}}}
+	doc := docDocument{Sections: []docSection{sec}, EvenAndOddHeaders: true, PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte{0, 'E', 0, 'v', 0, 'e', 0, 'n', 0, 'H', 0, 'e', 0, 'a', 0, 'd', 0, 'e', 0, 'r'}) {
+		t.Fatal("even header missing on page numbered 2")
+	}
+}
+
+func TestPageFieldUsesPageAfterBreakWithinParagraph(t *testing.T) {
+	p := docParagraph{Runs: []docRun{{Text: "Before"}, {PageBreak: true}, {Text: "Page "}, {Text: "1", PageNumber: true}}}
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1)); pages != 2 {
+		t.Fatalf("expected two pages, got %d", pages)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte{0, '2'}) || bytes.Contains(stream, []byte{0, '1'}) {
+		t.Fatal("PAGE field after break does not display page 2")
+	}
+}
+
+func TestPageFieldUsesPageAfterAutomaticPageBreak(t *testing.T) {
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400}
+	r, err := newRenderer(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := docParagraph{Runs: []docRun{{Text: "Page "}, {Text: "1", PageNumber: true}}}
+	r.drawParagraph(p, r.left, r.bodyBottom()-5, 200, true)
+	var out bytes.Buffer
+	if err := r.pdf.Output(&out); err != nil {
+		t.Fatal(err)
+	}
+	if r.pdf.PageNo() != 2 || !bytes.Contains(pdfTextStreams(t, out.Bytes()), []byte{0, '2'}) {
+		t.Fatal("PAGE field must use the page that contains its text")
+	}
+}
+
+func TestSectionPageNumberRestartAppliesToBodyAndHeader(t *testing.T) {
+	field := docParagraph{Runs: []docRun{{Text: "1", PageNumber: true}}}
+	first := docSection{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Header: []docParagraph{field}, HasPageStart: true, PageStart: 7}
+	second := first
+	second.PageStart = 1
+	second.PageFormat = "lowerRoman"
+	second.BreakType = "nextPage"
+	doc := docDocument{Sections: []docSection{first, second}, PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Header: first.Header, Blocks: []docBlock{{Paragraph: &field, EndsSection: true}, {Paragraph: &field}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if bytes.Count(stream, []byte{0, '7'}) < 2 || bytes.Count(stream, []byte{0, 'i'}) < 2 {
+		t.Fatalf("section page fields incorrect: %q", stream)
+	}
+}
+
+func TestEqualColumnsFlowToNextColumnBeforeNewPage(t *testing.T) {
+	sec := docSection{PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, ColumnCount: 2, ColumnGap: 400}
+	doc := docDocument{Sections: []docSection{sec}, PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400}
+	for i := 0; i < 15; i++ {
+		p := docParagraph{Runs: []docRun{{Text: fmt.Sprintf("Row%02d", i), Size: 24}}}
+		doc.Blocks = append(doc.Blocks, docBlock{Paragraph: &p})
+	}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1)); pages != 1 {
+		t.Fatalf("expected both columns on one page, got %d pages", pages)
+	}
+	stream := pdfTextStreams(t, pdf)
+	match := regexp.MustCompile(`BT ([0-9.]+) [0-9.]+ Td \(\x00R\x00o\x00w\x001\x004\) Tj`).FindSubmatch(stream)
+	if len(match) != 2 {
+		t.Fatalf("last row missing: %q", stream)
+	}
+	x, err := strconv.ParseFloat(string(match[1]), 64)
+	if err != nil || x < 100 {
+		t.Fatalf("last row not in second column: x=%s", match[1])
+	}
+}
+
+func TestEqualColumnsSplitParagraphAcrossColumns(t *testing.T) {
+	sec := docSection{PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, ColumnCount: 2, ColumnGap: 400, ColumnSeparator: true}
+	p := docParagraph{Runs: []docRun{{Text: strings.Repeat("word ", 35), Size: 24}}}
+	doc := docDocument{Sections: []docSection{sec}, PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1)); pages != 1 {
+		t.Fatalf("expected one page, got %d", pages)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if n := bytes.Count(stream, []byte{0, 'w', 0, 'o', 0, 'r', 0, 'd'}); n != 35 {
+		t.Fatalf("expected 35 words, got %d", n)
+	}
+	positions := regexp.MustCompile(`BT ([0-9.]+) [0-9.]+ Td \(\x00w\x00o\x00r\x00d\) Tj`).FindAllSubmatch(stream, -1)
+	second := false
+	for _, p := range positions {
+		x, _ := strconv.ParseFloat(string(p[1]), 64)
+		second = second || x > 100
+	}
+	if !second {
+		t.Fatal("paragraph did not flow to second column")
+	}
+	if !bytes.Contains(stream, []byte(" l S")) {
+		t.Fatal("column separator missing")
+	}
+}
+
+func TestExplicitColumnBreakMovesTextToNextColumn(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Before</t><br type="column"/><t>After</t></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	sec := docSection{PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, ColumnCount: 2, ColumnGap: 400}
+	doc := docDocument{Sections: []docSection{sec}, PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1)); pages != 1 {
+		t.Fatalf("expected one page, got %d", pages)
+	}
+	match := regexp.MustCompile(`BT ([0-9.]+) [0-9.]+ Td \(\x00A\x00f\x00t\x00e\x00r\) Tj`).FindSubmatch(pdfTextStreams(t, pdf))
+	if len(match) != 2 {
+		t.Fatal("text after column break missing")
+	}
+	x, _ := strconv.ParseFloat(string(match[1]), 64)
+	if x < 100 {
+		t.Fatalf("text did not move to second column: x=%.2f", x)
+	}
+}
+
+func TestColumnBreakOnLastColumnStartsNextPage(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>First</t><br type="column"/><t>Second</t><br type="column"/><t>Third</t></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	sec := docSection{PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, ColumnCount: 2, ColumnGap: 400}
+	doc := docDocument{Sections: []docSection{sec}, PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1)); pages != 2 {
+		t.Fatalf("expected two pages, got %d", pages)
+	}
+	match := regexp.MustCompile(`BT ([0-9.]+) [0-9.]+ Td \(\x00T\x00h\x00i\x00r\x00d\) Tj`).FindSubmatch(pdfTextStreams(t, pdf))
+	if len(match) != 2 {
+		t.Fatal("third text missing")
+	}
+	x, _ := strconv.ParseFloat(string(match[1]), 64)
+	if math.Abs(x-20) > 0.01 {
+		t.Fatalf("third text starts at %.2f, expected first column", x)
+	}
+}
+
+func TestEqualColumnsSplitTableAcrossColumns(t *testing.T) {
+	sec := docSection{PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, ColumnCount: 2, ColumnGap: 400}
+	table := docTable{Grid: []int{1200}}
+	for i := 0; i < 15; i++ {
+		cell := docCell{Span: 1, Width: 1200, Paragraphs: []docParagraph{{Runs: []docRun{{Text: fmt.Sprintf("Row%02d", i), Size: 24}}}}}
+		table.Rows = append(table.Rows, docRow{Cells: []docCell{cell}})
+	}
+	doc := docDocument{Sections: []docSection{sec}, PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Table: &table}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pages := len(regexp.MustCompile(`/Type\s*/Page\b`).FindAll(pdf, -1)); pages != 1 {
+		t.Fatalf("expected one page, got %d", pages)
+	}
+	match := regexp.MustCompile(`BT ([0-9.]+) [0-9.]+ Td \(\x00R\x00o\x00w\x001\x004\) Tj`).FindSubmatch(pdfTextStreams(t, pdf))
+	if len(match) != 2 {
+		t.Fatal("last table row missing")
+	}
+	x, _ := strconv.ParseFloat(string(match[1]), 64)
+	if x < 100 {
+		t.Fatalf("last row not in second column: %v", x)
+	}
+}
+
+func TestColumnSeparatorDoesNotExtendForTrailingEmptyParagraph(t *testing.T) {
+	sec := docSection{PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, ColumnCount: 2, ColumnGap: 400, ColumnSeparator: true}
+	doc := docDocument{Sections: []docSection{sec}, PageWidth: 4000, PageHeight: 4000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400}
+	r, err := newRenderer(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.y = r.drawParagraph(docParagraph{Runs: []docRun{{Text: "Text"}}}, r.bodyX(), r.y, r.bodyWidth(), true)
+	end := r.columnMax
+	r.y = r.drawParagraph(docParagraph{}, r.bodyX(), r.y, r.bodyWidth(), true)
+	if r.columnMax != end {
+		t.Fatalf("trailing empty paragraph extended separator from %.2f to %.2f", end, r.columnMax)
+	}
+}
+
+func TestPageFieldFormattingSwitchOverridesSection(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><fldSimple instr="PAGE \* ROMAN"><r><t>4</t></r></fldSimple><r><t> </t></r><r><fldChar fldCharType="begin"/></r><r><instrText>PAGE \* roman</instrText></r><r><fldChar fldCharType="separate"/></r><r><fldChar fldCharType="end"/></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	sec := docSection{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, HasPageStart: true, PageStart: 4, PageFormat: "decimal"}
+	doc := docDocument{Sections: []docSection{sec}, PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte{0, 'I', 0, 'V'}) || !bytes.Contains(stream, []byte{0, 'i', 0, 'v'}) {
+		t.Fatalf("page field formatting switches missing: %q", stream)
+	}
+}
+
+func TestTotalPagesFieldSupportsFormatSwitch(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Pages </t></r><fldSimple instr="NUMPAGES \* ROMAN"><r><t>1</t></r></fldSimple><r><t> / </t></r><fldSimple instr="NUMPAGES \* Arabic"><r><t>1</t></r></fldSimple></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	last := docParagraph{PageBreakBefore: true, Runs: []docRun{{Text: "Last"}}}
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}, {Paragraph: &last}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte{0, 'I', 0, 'I'}) || !bytes.Contains(stream, []byte{0, '2'}) {
+		t.Fatalf("NUMPAGES switches missing: %q", stream)
+	}
+}
+
+func TestSplitCachedPageFieldProducesOneDynamicValue(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><fldChar fldCharType="begin"/></r><r><instrText>PAGE</instrText></r><r><fldChar fldCharType="separate"/></r><r><t>1</t></r><r><t>2</t></r><r><fldChar fldCharType="end"/></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	sec := docSection{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, HasPageStart: true, PageStart: 4}
+	doc := docDocument{Sections: []docSection{sec}, PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := bytes.Count(pdfTextStreams(t, pdf), []byte{0, '4'}); n != 1 {
+		t.Fatalf("expected one page number, got %d", n)
+	}
+}
+
 func TestTabAdvancesToParagraphTabStop(t *testing.T) {
 	doc := docDocument{PageWidth: 11906, PageHeight: 16838, MarginLeft: 1440, MarginRight: 1440, MarginTop: 1440, MarginBottom: 1440}
 	r, err := newRenderer(context.Background(), doc)
@@ -197,6 +1034,44 @@ func TestTabAdvancesToParagraphTabStop(t *testing.T) {
 	startB := lines[0].parts[0].width + lines[0].parts[1].width
 	if math.Abs(startB-72) > 0.01 {
 		t.Fatalf("B starts at %.2f pt, expected 72 pt", startB)
+	}
+}
+
+func TestRightTabAlignsFollowingRunsAtStop(t *testing.T) {
+	r, err := newRenderer(context.Background(), docDocument{PageWidth: 11906, PageHeight: 16838, MarginLeft: 1440, MarginRight: 1440, MarginTop: 1440, MarginBottom: 1440})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := parseXML(strings.NewReader(`<p><pPr><tabs><tab val="right" pos="4000"/></tabs></pPr><r><t>Name</t><tab/></r><r><t>31/07/</t></r><r><rPr><b/></rPr><t>2026</t></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := r.lines(parseParagraph(node, 0, nil), 200)
+	if len(lines) != 1 {
+		t.Fatalf("expected one line, got %+v", lines)
+	}
+	if math.Abs(lines[0].width-200) > 0.01 {
+		t.Fatalf("right edge %.2f, expected 200", lines[0].width)
+	}
+}
+
+func TestCenterTabAlignsFollowingTextAtStop(t *testing.T) {
+	r, err := newRenderer(context.Background(), docDocument{PageWidth: 11906, PageHeight: 16838})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := parseXML(strings.NewReader(`<p><pPr><tabs><tab val="center" pos="2000"/></tabs></pPr><r><t>A</t><tab/><t>Centered</t></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := r.lines(parseParagraph(node, 0, nil), 200)
+	if len(lines) != 1 || len(lines[0].parts) != 3 {
+		t.Fatalf("unexpected lines: %+v", lines)
+	}
+	parts := lines[0].parts
+	center := parts[0].width + parts[1].width + parts[2].width/2
+	if math.Abs(center-100) > 0.01 {
+		t.Fatalf("center at %.2f, expected 100", center)
 	}
 }
 
@@ -578,6 +1453,210 @@ func TestTableCellShadingRendersBehindText(t *testing.T) {
 	}
 }
 
+func TestParagraphShadingDrawsBehindText(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><pPr><shd val="clear" fill="FFF2CC"/></pPr><r><t>Shaded</t></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	background := bytes.Index(stream, []byte("1.000 0.949 0.800 rg"))
+	text := bytes.Index(stream, []byte{0, 'S', 0, 'h', 0, 'a', 0, 'd', 0, 'e', 0, 'd'})
+	if background < 0 || text < 0 || background > text {
+		t.Fatalf("shading must appear before text: background=%d text=%d", background, text)
+	}
+}
+
+func TestParagraphBoxDrawsAllEdgesAndReservesTopSpace(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><pPr><pBdr><top val="single" sz="12" space="8" color="2E75B6"/><left val="single" sz="12" space="8" color="2E75B6"/><bottom val="single" sz="12" space="8" color="2E75B6"/><right val="single" sz="12" space="8" color="2E75B6"/></pBdr></pPr><r><t>Box</t></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	d := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400}
+	r, err := newRenderer(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.newPage()
+	start := r.y
+	end := r.drawParagraph(p, r.left, start, 200, false)
+	lineHeight := r.lines(p, 200)[0].height
+	if math.Abs(end-start-lineHeight-19) > 0.01 {
+		t.Fatalf("box height %.2f, want %.2f", end-start, lineHeight+19)
+	}
+	var out bytes.Buffer
+	if err := r.pdf.Output(&out); err != nil {
+		t.Fatal(err)
+	}
+	if n := bytes.Count(pdfTextStreams(t, out.Bytes()), []byte(" l S")); n != 4 {
+		t.Fatalf("got %d border edges, want 4", n)
+	}
+}
+
+func TestVMLFallbackRectangleIsRendered(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><AlternateContent><Fallback><pict><rect style="position:absolute;margin-left:10pt;margin-top:5pt;width:1in;height:30pt" fillcolor="#4472c4" stroked="f"/></pict></Fallback></AlternateContent></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(pdfTextStreams(t, pdf), []byte("0.267 0.447 0.769 rg")) {
+		t.Fatalf("blue VML rectangle missing: shapes=%+v stream=%s", p.Shapes, pdfTextStreams(t, pdf))
+	}
+}
+
+func TestMultipleVMLShapesInOneRunAreRendered(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><rect style="margin-left:10pt;width:40pt;height:20pt" fillcolor="#FF0000" stroked="f"/></pict><pict><rect style="margin-left:60pt;width:40pt;height:20pt" fillcolor="#0000FF" stroked="f"/></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte("1.000 0.000 0.000 rg")) || !bytes.Contains(stream, []byte("0.000 0.000 1.000 rg")) {
+		t.Fatalf("both shapes must render, parsed: %+v", p.Shapes)
+	}
+}
+
+func TestVMLFallbackUsesItsOwnAlternatePreset(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><AlternateContent><Choice><drawing><prstGeom prst="triangle"/></drawing></Choice><Fallback><pict><shape type="#_x0000_t5" style="width:40pt;height:20pt"/></pict></Fallback></AlternateContent><AlternateContent><Choice><drawing><prstGeom prst="round2SameRect"/></drawing></Choice><Fallback><pict><shape style="width:40pt;height:20pt"/></pict></Fallback></AlternateContent></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	if len(p.Shapes) != 2 || p.Shapes[0].Kind != "triangle" || p.Shapes[1].Kind != "roundTop" {
+		t.Fatalf("incorrect shape presets: %+v", p.Shapes)
+	}
+}
+
+func TestVMLShapeUsesStrokeAndTransparentFill(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><rect style="margin-left:10pt;margin-top:5pt;width:60pt;height:30pt" filled="f" strokecolor="#FF0000" strokeweight="2.5pt"/></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte("1.000 0.000 0.000 RG")) || !bytes.Contains(stream, []byte("2.50 w")) || !bytes.Contains(stream, []byte(" re S")) {
+		t.Fatalf("expected unfilled red rectangle with 2.5 pt border, got %s", stream)
+	}
+}
+
+func TestFloatingShapeFollowsAnchorToNextPage(t *testing.T) {
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400}
+	r, err := newRenderer(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := docParagraph{Runs: []docRun{{Text: "Anchor", Size: 24}}, Shapes: []docShape{{Kind: "rect", Fill: "#4472c4", NoStroke: true, Width: 50, Height: 30}}}
+	r.drawParagraph(p, r.left, r.bodyBottom()-5, 200, true)
+	var out bytes.Buffer
+	if err := r.pdf.Output(&out); err != nil {
+		t.Fatal(err)
+	}
+	if r.pdf.PageNo() != 2 {
+		t.Fatalf("expected two pages, got %d", r.pdf.PageNo())
+	}
+	var pages [][]byte
+	for _, m := range regexp.MustCompile(`(?s)stream\r?\n(.*?)\r?\nendstream`).FindAllSubmatch(out.Bytes(), -1) {
+		zr, err := zlib.NewReader(bytes.NewReader(m[1]))
+		if err != nil {
+			continue
+		}
+		content, err := io.ReadAll(zr)
+		zr.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(content, []byte("0.267 0.447 0.769 rg")) || bytes.Contains(content, []byte{0, 'A', 0, 'n', 0, 'c', 0, 'h', 0, 'o', 0, 'r'}) {
+			pages = append(pages, content)
+		}
+	}
+	if len(pages) != 1 || !bytes.Contains(pages[0], []byte("0.267 0.447 0.769 rg")) || !bytes.Contains(pages[0], []byte{0, 'A', 0, 'n', 0, 'c', 0, 'h', 0, 'o', 0, 'r'}) {
+		t.Fatal("shape and anchor must be on the same page")
+	}
+}
+
+func TestFloatingShapeBeforeExplicitBreakRemainsOnPreviousPage(t *testing.T) {
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400}
+	r, err := newRenderer(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := docParagraph{Runs: []docRun{{PageBreak: true}, {Text: "After", Size: 24}}, Shapes: []docShape{{Kind: "rect", Fill: "#4472c4", NoStroke: true, Width: 50, Height: 30}}}
+	r.drawParagraph(p, r.left, r.y, 200, true)
+	var out bytes.Buffer
+	if err := r.pdf.Output(&out); err != nil {
+		t.Fatal(err)
+	}
+	var shapePage, textPage int
+	for _, m := range regexp.MustCompile(`(?s)stream\r?\n(.*?)\r?\nendstream`).FindAllSubmatch(out.Bytes(), -1) {
+		zr, err := zlib.NewReader(bytes.NewReader(m[1]))
+		if err != nil {
+			continue
+		}
+		content, err := io.ReadAll(zr)
+		zr.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(content, []byte(" re f")) {
+			shapePage++
+		}
+		if bytes.Contains(content, []byte{0, 'A', 0, 'f', 0, 't', 0, 'e', 0, 'r'}) {
+			textPage++
+			if bytes.Contains(content, []byte(" re f")) {
+				t.Fatal("shape moved past explicit break")
+			}
+		}
+	}
+	if shapePage != 1 || textPage != 1 {
+		t.Fatalf("shape streams=%d text streams=%d", shapePage, textPage)
+	}
+}
+
+func TestVMLFallbackRoundedAndSmileyShapesRender(t *testing.T) {
+	for _, tc := range []struct{ name, preset, shape string }{
+		{"rounded top", "round2SameRect", `<shape style="margin-left:10pt;margin-top:5pt;width:80pt;height:50pt" fillcolor="#4472c4" stroked="f"/>`},
+		{"smiley", "smileyFace", `<shape type="#_x0000_t96" style="margin-left:10pt;margin-top:5pt;width:80pt;height:50pt" fillcolor="#4472c4"/>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><AlternateContent><Choice><drawing><prstGeom prst="` + tc.preset + `"/></drawing></Choice><Fallback><pict>` + tc.shape + `</pict></Fallback></AlternateContent></r></p>`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := parseParagraph(node, 0, nil)
+			doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+			pdf, err := renderDOCX(context.Background(), doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := pdfTextStreams(t, pdf)
+			if !bytes.Contains(stream, []byte("0.267 0.447 0.769 rg")) || !bytes.Contains(stream, []byte(" c")) {
+				t.Fatal("filled curved shape missing")
+			}
+		})
+	}
+}
+
 func TestMergedCellShadingContinuesAcrossRows(t *testing.T) {
 	start := docCell{Span: 1, Width: 2000, Fill: "D6EAF8", VMerge: "restart", Paragraphs: []docParagraph{{Runs: []docRun{{Text: "Merge", Size: 24}}}}}
 	cont := docCell{Span: 1, Width: 2000, VMerge: "continue", Paragraphs: []docParagraph{{Runs: []docRun{{Text: "", Size: 24}}}}}
@@ -647,6 +1726,155 @@ func TestTableOnlyTopBorderIsRendered(t *testing.T) {
 	}
 }
 
+func TestTableAlignmentUsesCompatibilityMode(t *testing.T) {
+	convert := func(mode string) float64 {
+		t.Helper()
+		var input bytes.Buffer
+		z := zip.NewWriter(&input)
+		files := map[string]string{
+			"word/document.xml": `<document><body><tbl><tblGrid><gridCol w="3000"/></tblGrid><tr><tc><tcPr><tcW w="3000"/></tcPr><p><r><t>Cell</t></r></p></tc></tr></tbl></body></document>`,
+			"word/settings.xml": `<settings><compat><compatSetting name="compatibilityMode" val="` + mode + `"/></compat></settings>`,
+		}
+		for name, content := range files {
+			w, err := z.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = io.WriteString(w, content); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
+		d, err := parseDOCX(input.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.ModernTableAlignment != (mode == "15") {
+			t.Fatalf("mode %s parsed incorrectly", mode)
+		}
+		pdf, err := renderDOCX(context.Background(), d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos := regexp.MustCompile(`BT ([0-9.]+) [0-9.]+ Td \(`).FindSubmatch(pdfTextStreams(t, pdf))
+		if len(pos) < 2 {
+			t.Fatal("cell text not found")
+		}
+		x, err := strconv.ParseFloat(string(pos[1]), 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return x
+	}
+	legacy, modern := convert("14"), convert("15")
+	if math.Abs(modern-legacy-5.4) > 0.01 {
+		t.Fatalf("table alignment difference %.2f, expected 5.4", modern-legacy)
+	}
+}
+
+func TestTableCenterAndRightAlignmentUseAvailableWidth(t *testing.T) {
+	d := docDocument{PageWidth: 12000, PageHeight: 16000, MarginLeft: 1000, MarginRight: 1000, ModernTableAlignment: true}
+	r, err := newRenderer(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		align    string
+		expected float64
+	}{{"center", 175}, {"right", 300}} {
+		node, err := parseXML(strings.NewReader(`<tbl><tblPr><jc val="` + tc.align + `"/></tblPr><tblGrid><gridCol w="3000"/><gridCol w="2000"/></tblGrid><tr><tc><p><r><t>Cell</t></r></p></tc></tr></tbl>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		table := parseTable(node, 0, nil)
+		if table.Align != tc.align {
+			t.Fatalf("alignment %q, expected %q", table.Align, tc.align)
+		}
+		if got := r.tableX(&table, 50, 500); math.Abs(got-tc.expected) > 0.01 {
+			t.Errorf("%s x=%v, expected %v", tc.align, got, tc.expected)
+		}
+	}
+	center := docTable{Grid: []int{2000}, Align: "center"}
+	if got := r.tableX(&center, 80, 200); got != 130 {
+		t.Fatalf("nested table used wrong available width: %v", got)
+	}
+}
+
+func TestTableAlignmentInheritsStyleAndDirectValueWins(t *testing.T) {
+	tblPr, err := parseXML(strings.NewReader(`<tblPr><jc val="center"/></tblPr>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	styles := map[string]paragraphStyle{"Base": {table: tblPr}, "Child": {basedOn: "Base"}}
+	for _, tc := range []struct{ direct, expected string }{{"", "center"}, {`<jc val="right"/>`, "right"}} {
+		n, err := parseXML(strings.NewReader(`<tbl><tblPr><tblStyle val="Child"/>` + tc.direct + `</tblPr></tbl>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := parseTable(n, 0, styles).Align; got != tc.expected {
+			t.Fatalf("alignment %q, expected %q", got, tc.expected)
+		}
+	}
+}
+
+func TestTableAndCellMarginsAreInheritedAndApplied(t *testing.T) {
+	var input bytes.Buffer
+	z := zip.NewWriter(&input)
+	files := map[string]string{
+		"word/document.xml": `<document><body><tbl><tblPr><tblStyle val="Child"/><tblCellMar><right w="300" type="dxa"/></tblCellMar></tblPr><tblGrid><gridCol w="3000"/></tblGrid><tr><tc><tcPr><tcMar><left w="600" type="dxa"/><top w="0" type="dxa"/></tcMar></tcPr><p><r><rPr><sz val="24"/></rPr><t>Cell</t></r></p></tc></tr></tbl></body></document>`,
+		"word/settings.xml": `<settings><compat><compatSetting name="compatibilityMode" val="15"/></compat></settings>`,
+		"word/styles.xml":   `<styles><style type="table" default="1" styleId="Normal"><tblPr><tblCellMar><left w="200" type="dxa"/><right w="100" type="dxa"/><top w="40" type="dxa"/><bottom w="60" type="dxa"/></tblCellMar></tblPr></style><style type="table" styleId="Child"><basedOn val="Normal"/><tblPr><tblCellMar><left w="400" type="dxa"/></tblCellMar></tblPr></style></styles>`,
+	}
+	for name, content := range files {
+		w, err := z.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = io.WriteString(w, content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := parseDOCX(input.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := d.Blocks[0].Table
+	if *table.Margins != (cellMargins{left: 400, right: 300, top: 40, bottom: 60}) {
+		t.Fatalf("table margins: %+v", *table.Margins)
+	}
+	if got := *table.Rows[0].Cells[0].Margins; got != (cellMargins{left: 600, right: 300, top: 0, bottom: 60}) {
+		t.Fatalf("cell margins: %+v", got)
+	}
+	r, err := newRenderer(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, height := r.tableRowLayout(table, &table.Rows[0], 0)
+	if math.Abs(height-16.8) > 0.01 {
+		t.Fatalf("row height %v, expected 16.8", height)
+	}
+	pdf, err := renderDOCX(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := regexp.MustCompile(`BT ([0-9.]+) [0-9.]+ Td \(`).FindSubmatch(pdfTextStreams(t, pdf))
+	if len(pos) < 2 {
+		t.Fatal("cell text not found")
+	}
+	x, err := strconv.ParseFloat(string(pos[1]), 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(x-102) > 0.01 {
+		t.Fatalf("cell text x=%v, expected 102", x)
+	}
+}
+
 func TestDashedTableAndDoubleParagraphBorders(t *testing.T) {
 	node, err := parseXML(strings.NewReader(`<tbl><tblPr><tblBorders><top val="dashed" sz="8" color="FF0000"/></tblBorders></tblPr><tblGrid><gridCol w="2000"/></tblGrid><tr><tc><p><r><t>Cell</t></r></p></tc></tr></tbl>`))
 	if err != nil {
@@ -664,11 +1892,23 @@ func TestDashedTableAndDoubleParagraphBorders(t *testing.T) {
 		t.Fatal(err)
 	}
 	stream := pdfTextStreams(t, pdf)
-	if !bytes.Contains(stream, []byte("[4.00 2.00] 0.00 d")) || !bytes.Contains(stream, []byte("[] 0.00 d")) {
+	if !bytes.Contains(stream, []byte("[8.00 2.50] 0.00 d")) || !bytes.Contains(stream, []byte("[] 0.00 d")) {
 		t.Fatal("dashed border pattern missing or not reset")
 	}
 	if n := bytes.Count(stream, []byte(" l S")); n != 3 {
 		t.Fatalf("expected dashed line plus two double-border strokes, got %d", n)
+	}
+	if !bytes.Contains(stream, []byte("3.00 w")) {
+		t.Fatal("double border must preserve the specified stroke width")
+	}
+	lines := regexp.MustCompile(`(?m)[0-9.]+ ([0-9.]+) m [0-9.]+ [0-9.]+ l S`).FindAllSubmatch(stream, -1)
+	if len(lines) != 3 {
+		t.Fatalf("expected three horizontal lines, got %d", len(lines))
+	}
+	y1, _ := strconv.ParseFloat(string(lines[1][1]), 64)
+	y2, _ := strconv.ParseFloat(string(lines[2][1]), 64)
+	if math.Abs(math.Abs(y1-y2)-6) > 0.02 {
+		t.Fatalf("double border stroke distance %.2f, expected 6", math.Abs(y1-y2))
 	}
 	if !bytes.Contains(stream, []byte("1.000 0.000 0.000 RG")) || !bytes.Contains(stream, []byte("0.000 0.000 1.000 RG")) {
 		t.Fatal("border colors missing")
@@ -1492,5 +2732,51 @@ func TestInternalLinkToUnrenderedBookmarkHasNoAnnotation(t *testing.T) {
 	}
 	if bytes.Contains(pdf, []byte("/Subtype /Link")) {
 		t.Fatal("unrendered destination must not produce an invalid link")
+	}
+}
+
+func TestEmptySimplePageFieldsRenderDynamicValues(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><fldSimple instr="PAGE \* ROMAN"><r/></fldSimple><r><t> / </t></r><fldSimple instr="NUMPAGES"><r/></fldSimple></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	last := docParagraph{PageBreakBefore: true, Runs: []docRun{{Text: "Last"}}}
+	sec := docSection{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, HasPageStart: true, PageStart: 4}
+	doc := docDocument{Sections: []docSection{sec}, PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}, {Paragraph: &last}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte{0, 'I', 0, 'V'}) || !bytes.Contains(stream, []byte{0, '2'}) {
+		t.Fatalf("dynamic page fields missing: %q", stream)
+	}
+}
+
+func TestTableRowBorderAllowanceUsesAdjacentEdges(t *testing.T) {
+	table := docTable{BorderEdges: map[string]docBorder{
+		"top":     {Enabled: true, Size: 32},
+		"insideH": {Enabled: true, Size: 8},
+		"bottom":  {Enabled: true, Size: 16},
+	}, Rows: []docRow{{Cells: []docCell{{Span: 1}}}, {Cells: []docCell{{Span: 1}}}}}
+	if got := tableRowBorderAllowance(&table, 0); got != 2.5 {
+		t.Fatalf("first row allowance = %v, want 2.5", got)
+	}
+	if got := tableRowBorderAllowance(&table, 1); got != 1.5 {
+		t.Fatalf("second row allowance = %v, want 1.5", got)
+	}
+}
+
+func TestTableRowBorderAllowanceAccountsForOpposingCellBorders(t *testing.T) {
+	border := docBorder{Enabled: true, Size: 32}
+	table := docTable{Rows: []docRow{
+		{Cells: []docCell{{Span: 2, BorderEdges: map[string]docBorder{"bottom": border}}}},
+		{Cells: []docCell{{Span: 1}, {Span: 1}}},
+	}}
+	for i := range table.Rows {
+		if got := tableRowBorderAllowance(&table, i); got != 2 {
+			t.Errorf("row %d allowance = %v, want 2", i, got)
+		}
 	}
 }

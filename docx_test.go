@@ -152,6 +152,17 @@ func TestFootnotesAndReferencesAreParsed(t *testing.T) {
 	}
 }
 
+func TestTableHeaderFlagParsesOnAndOff(t *testing.T) {
+	n, err := parseXML(strings.NewReader(`<tbl><tr><trPr><tblHeader/></trPr><tc><p/></tc></tr><tr><trPr><tblHeader val="0"/></trPr><tc><p/></tc></tr></tbl>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := parseTable(n, 0, nil)
+	if len(table.Rows) != 2 || !table.Rows[0].RepeatHeader || table.Rows[1].RepeatHeader {
+		t.Fatalf("header flags: %+v", table.Rows)
+	}
+}
+
 func TestAgreementTableVerticalAlignment(t *testing.T) {
 	b, err := os.ReadFile("examples/mau-bien-ban-thoa-thuan.docx")
 	if err != nil {
@@ -387,6 +398,17 @@ func TestComplexPageFieldsAreRecognized(t *testing.T) {
 	}
 }
 
+func TestComplexPageFieldsWithoutCachedResults(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><fldChar fldCharType="begin"/></r><r><instrText> PAGE </instrText></r><r><fldChar fldCharType="separate"/></r><r><rPr><b/><sz val="28"/></rPr><fldChar fldCharType="end"/></r><r><fldChar fldCharType="begin"/></r><r><instrText> NUMPAGES </instrText></r><r><fldChar fldCharType="separate"/></r><r><fldChar fldCharType="end"/></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	if len(p.Runs) != 2 || !p.Runs[0].PageNumber || !p.Runs[0].Bold || p.Runs[0].Size != 28 || !p.Runs[1].TotalPages {
+		t.Fatalf("fields and formatting missing: %+v", p.Runs)
+	}
+}
+
 func TestRunHighlightStrikeAndVerticalPosition(t *testing.T) {
 	node, err := parseXML(strings.NewReader(`<p><r><rPr><highlight val="yellow"/><strike/><vertAlign val="superscript"/></rPr><t>2</t></r><r><rPr><strike val="0"/><highlight val="none"/><vertAlign val="subscript"/></rPr><t>3</t></r></p>`))
 	if err != nil {
@@ -500,6 +522,119 @@ func TestNestedTableResolvesImagesAndNumbering(t *testing.T) {
 	p := &nested.Rows[0].Cells[0].Paragraphs[0]
 	if p.NumberLabel != "1." || len(p.Runs) != 2 || p.Runs[0].ImageType != "PNG" || string(p.Runs[0].ImageData) != "image bytes" {
 		t.Fatalf("nested numbering/image not resolved: %+v", p)
+	}
+}
+
+func TestAlternateContentDrawingPreservesImageOrder(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Before</t><AlternateContent><Choice><drawing><inline><extent cx="914400" cy="457200"/><graphic><blip embed="rId1"/></graphic></inline></drawing></Choice><Fallback><pict><shape><imagedata id="rId1"/></shape></pict></Fallback></AlternateContent><t>After</t></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	if len(p.Runs) != 3 || p.Runs[0].Text != "Before" || p.Runs[1].ImageID != "rId1" || p.Runs[1].ImageWidth != 72 || p.Runs[2].Text != "After" {
+		t.Fatalf("image or surrounding text missing/out of order: %+v", p.Runs)
+	}
+}
+
+func TestVMLImagePreservesOrderAndDimensions(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Before</t><pict><shape style="width:1in;height:36pt"><imagedata id="image1"/></shape></pict><t>After</t></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	if len(p.Runs) != 3 || p.Runs[0].Text != "Before" || p.Runs[1].ImageID != "image1" || p.Runs[1].ImageWidth != 72 || p.Runs[1].ImageHeight != 36 || p.Runs[2].Text != "After" {
+		t.Fatalf("image missing, mis-sized or out of order: %+v", p.Runs)
+	}
+}
+
+func TestVMLImageCropFractions(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><pict><shape style="width:50pt;height:25pt"><imagedata id="logo" cropleft=".25" croptop="10%" cropright="16384f" cropbottom="-0.05"/></shape></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	if len(p.Runs) != 1 || p.Runs[0].ImageCrop != [4]int{25000, 10000, 25000, -5000} {
+		t.Fatalf("incorrect VML crop: %+v", p.Runs)
+	}
+}
+
+func TestVMLImagePageRelativeAnchor(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><pict><shape style="position:absolute;margin-left:100pt;margin-top:80pt;width:50pt;height:25pt;mso-position-horizontal-relative:page;mso-position-vertical-relative:page;z-index:-1"><imagedata id="logo"/></shape></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	if len(p.Runs) != 1 || p.Runs[0].Anchor == nil {
+		t.Fatalf("missing image anchor: %+v", p.Runs)
+	}
+	a := p.Runs[0].Anchor
+	if a.RelativeH != "page" || a.RelativeV != "page" || a.OffsetX != 100 || a.OffsetY != 80 || !a.Behind {
+		t.Fatalf("incorrect anchor: %+v", a)
+	}
+}
+
+func TestDrawingAndVMLImageFlipFlags(t *testing.T) {
+	for _, tc := range []struct {
+		xml  string
+		want [2]bool
+	}{
+		{`<p><r><drawing><inline><extent cx="635000" cy="317500"/><blip embed="i"/><spPr><xfrm flipH="0" flipV="true"/></spPr></inline></drawing></r></p>`, [2]bool{false, true}},
+		{`<p><r><pict><shape style="width:50pt;height:25pt;flip:x y"><imagedata id="i"/></shape></pict></r></p>`, [2]bool{true, true}},
+	} {
+		node, err := parseXML(strings.NewReader(tc.xml))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := parseParagraph(node, 0, nil)
+		if len(p.Runs) != 1 || p.Runs[0].ImageFlip != tc.want {
+			t.Errorf("flip=%+v, want %+v", p.Runs, tc.want)
+		}
+	}
+}
+
+func TestSectionPageNumberProperties(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<sectPr><pgNumType start="4" fmt="upperRoman"/></sectPr>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec := readSection(node, docSection{}, nil, nil, nil, 0, nil)
+	if !sec.HasPageStart || sec.PageStart != 4 || sec.PageFormat != "upperRoman" {
+		t.Fatalf("page number settings missing: %+v", sec)
+	}
+	next := readSection(nil, sec, nil, nil, nil, 0, nil)
+	if next.HasPageStart || next.PageFormat != "decimal" {
+		t.Fatalf("page restart or format leaked into next section: %+v", next)
+	}
+}
+
+func TestPageFieldFormatSwitches(t *testing.T) {
+	for _, tc := range []struct{ instruction, want string }{
+		{`PAGE \* ROMAN`, "upperRoman"}, {`PAGE \* roman`, "lowerRoman"},
+		{`PAGE \* ALPHABETIC`, "upperLetter"}, {`PAGE \* alphabetic`, "lowerLetter"},
+		{`PAGE \* Arabic`, "decimal"}, {`PAGE \* MERGEFORMAT`, ""},
+	} {
+		if got := fieldNumberFormat(tc.instruction); got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.instruction, got, tc.want)
+		}
+	}
+}
+
+func TestVMLImageDefaultAndDisabledBorders(t *testing.T) {
+	for _, tc := range []struct {
+		attrs      string
+		wantBorder bool
+	}{{"", true}, {`stroked="false"`, false}, {`stroked="f"`, false}} {
+		node, err := parseXML(strings.NewReader(`<p><r><pict><shape style="width:50pt;height:25pt" ` + tc.attrs + `><imagedata id="logo"/></shape></pict></r></p>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := parseParagraph(node, 0, nil)
+		if len(p.Runs) != 1 || (p.Runs[0].ImageStroke != nil) != tc.wantBorder {
+			t.Fatalf("attrs=%q runs=%+v", tc.attrs, p.Runs)
+		}
+		if tc.wantBorder && p.Runs[0].ImageStroke.Width != 0.75 {
+			t.Fatalf("default width=%v", p.Runs[0].ImageStroke.Width)
+		}
 	}
 }
 
@@ -649,5 +784,48 @@ func TestBookmarkAndInternalHyperlinkAreParsedInOrder(t *testing.T) {
 	p := parseParagraph(node, 0, nil)
 	if len(p.Runs) != 3 || p.Runs[0].Link != "#section2" || p.Runs[1].Bookmark != "section2" || p.Runs[2].Text != "Destination" {
 		t.Fatalf("internal links/bookmarks: %+v", p.Runs)
+	}
+}
+
+func TestSplitSimplePageFieldAndOtherCachedFields(t *testing.T) {
+	for _, tc := range []struct {
+		instruction string
+		wantRuns    int
+		page, total bool
+	}{
+		{"PAGE", 1, true, false},
+		{"NUMPAGES", 1, false, true},
+		{"AUTHOR", 2, false, false},
+	} {
+		t.Run(tc.instruction, func(t *testing.T) {
+			node, err := parseXML(strings.NewReader(`<p><fldSimple instr="` + tc.instruction + `"><r><t>1</t></r><r><t>2</t></r></fldSimple></p>`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := parseParagraph(node, 0, nil)
+			if len(p.Runs) != tc.wantRuns {
+				t.Fatalf("got %d runs, want %d", len(p.Runs), tc.wantRuns)
+			}
+			if p.Runs[0].PageNumber != tc.page || p.Runs[0].TotalPages != tc.total {
+				t.Fatalf("unexpected field flags: %+v", p.Runs[0])
+			}
+		})
+	}
+}
+
+func TestSimplePageFieldsWithoutCachedResults(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><fldSimple instr=" PAGE \* ROMAN "><r><rPr><b/><sz val="28"/></rPr><t></t></r></fldSimple><fldSimple instr=" NUMPAGES "><r/></fldSimple><fldSimple instr=" AUTHOR "><r/></fldSimple></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	if len(p.Runs) != 2 {
+		t.Fatalf("got %d runs, want two page fields", len(p.Runs))
+	}
+	if !p.Runs[0].PageNumber || !p.Runs[0].Bold || p.Runs[0].Size != 28 || p.Runs[0].FieldFormat != "upperRoman" {
+		t.Fatalf("unexpected page field: %+v", p.Runs[0])
+	}
+	if !p.Runs[1].TotalPages {
+		t.Fatalf("missing total pages: %+v", p.Runs[1])
 	}
 }

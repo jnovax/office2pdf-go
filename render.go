@@ -31,23 +31,46 @@ type fragment struct {
 	highlight                        string
 	baselineShift                    float64
 	tab                              bool
+	pageNumber                       bool
+	pageNumberFormat                 string
 	image                            []byte
 	imageType                        string
 	imageHeight                      float64
+	imageLayoutHeight                float64
 	actualText                       string
 	imageWidth                       float64
+	imageCrop                        [4]int
+	imageFlip                        [2]bool
+	imageRotation                    float64
+	imageStroke                      *imageStroke
 }
 type textLine struct {
 	parts         []fragment
 	width, height float64
 	baseline      float64
 	pageBreak     bool
+	columnBreak   bool
 }
 type documentRenderer struct {
 	pdf                                                *fpdf.Fpdf
 	pageWidth, pageHeight, left, right, top, bottom, y float64
 	ctx                                                context.Context
+	modernTableAlignment                               bool
+	repeatingTableHeader                               bool
+	pageNumberOffset                                   int
+	pageNumberFormat                                   string
+	totalPages                                         int
+	totalPagesUsed                                     bool
+	columnCount, currentColumn                         int
+	columnGap, columnStart, columnLineTop, columnMax   float64
+	columnSeparator, columnHasContent                  bool
 	header, footer                                     []docParagraph
+	firstHeader, firstFooter, evenHeader, evenFooter   []docParagraph
+	headerBlocks, footerBlocks                         []docBlock
+	firstHeaderBlocks, firstFooterBlocks               []docBlock
+	evenHeaderBlocks, evenFooterBlocks                 []docBlock
+	titlePage, evenAndOddHeaders                       bool
+	sectionStartPage                                   int
 	headerDistance, footerDistance                     float64
 	foreground                                         []floatingImage
 	bookmarks                                          map[string]int
@@ -89,7 +112,15 @@ func fontFamily(name string) string {
 	}
 }
 func (r *documentRenderer) setFont(f fragment) { r.pdf.SetFont(f.family, f.style, f.size) }
+func rotatedImageBounds(width, height, angle float64) (float64, float64) {
+	rad := angle * math.Pi / 180
+	c, s := math.Abs(math.Cos(rad)), math.Abs(math.Sin(rad))
+	return width*c + height*s, width*s + height*c
+}
 func newRenderer(ctx context.Context, d docDocument) (*documentRenderer, error) {
+	return newRendererWithTotal(ctx, d, 0)
+}
+func newRendererWithTotal(ctx context.Context, d docDocument, totalPages int) (*documentRenderer, error) {
 	w, h := twips(d.PageWidth), twips(d.PageHeight)
 	if w <= 0 {
 		w = 595.3
@@ -97,7 +128,7 @@ func newRenderer(ctx context.Context, d docDocument) (*documentRenderer, error) 
 	if h <= 0 {
 		h = 841.9
 	}
-	r := &documentRenderer{ctx: ctx, pageWidth: w, pageHeight: h, left: twips(d.MarginLeft), right: twips(d.MarginRight), top: twips(d.MarginTop), bottom: twips(d.MarginBottom), footnotes: d.Footnotes, pageFootnotes: map[int][]string{}, pageFootnoteMetrics: map[int]footnotePageMetrics{}, pageMetrics: map[int]footnotePageMetrics{}, finishedFootnotes: map[int]bool{}}
+	r := &documentRenderer{ctx: ctx, pageWidth: w, pageHeight: h, left: twips(d.MarginLeft), right: twips(d.MarginRight), top: twips(d.MarginTop), bottom: twips(d.MarginBottom), modernTableAlignment: d.ModernTableAlignment, footnotes: d.Footnotes, pageFootnotes: map[int][]string{}, pageFootnoteMetrics: map[int]footnotePageMetrics{}, pageMetrics: map[int]footnotePageMetrics{}, finishedFootnotes: map[int]bool{}, totalPages: totalPages}
 
 	r.pdf = fpdf.NewCustom(&fpdf.InitType{UnitStr: "pt", Size: fpdf.SizeType{Wd: w, Ht: h}})
 	r.pdf.AliasNbPages("")
@@ -117,30 +148,163 @@ func newRenderer(ctx context.Context, d docDocument) (*documentRenderer, error) 
 	r.footer = d.Footer
 	r.headerDistance = twips(d.HeaderDistance)
 	r.footerDistance = twips(d.FooterDistance)
+	r.evenAndOddHeaders = d.EvenAndOddHeaders
+	r.sectionStartPage = 1
+	if len(d.Sections) > 0 {
+		r.configurePageNumber(d.Sections[0], 1)
+		r.setColumns(d.Sections[0])
+		r.setRunningHeaders(d.Sections[0])
+		r.header, r.footer = d.Header, d.Footer
+	}
 	r.newPage()
 	return r, nil
 }
+func (r *documentRenderer) configurePageNumber(sec docSection, physicalPage int) {
+	if sec.HasPageStart {
+		r.pageNumberOffset = sec.PageStart - physicalPage
+	}
+	if sec.PageFormat != "" {
+		r.pageNumberFormat = sec.PageFormat
+	}
+}
+func (r *documentRenderer) displayedPageNumber(override string) string {
+	if override == "" {
+		override = r.pageNumberFormat
+	}
+	return formatNumber(r.pdf.PageNo()+r.pageNumberOffset, override)
+}
 func (r *documentRenderer) newPage() {
+	r.finishColumns(r.y)
 	r.finishFootnotes()
 	r.pdf.AddPageFormat("P", fpdf.SizeType{Wd: r.pageWidth, Ht: r.pageHeight})
 	r.pageMetrics[r.pdf.PageNo()] = footnotePageMetrics{r.pageWidth, r.pageHeight, r.left, r.right, r.top, r.bottom}
 	r.y = r.top
+	r.currentColumn, r.columnStart, r.columnLineTop, r.columnMax, r.columnHasContent = 0, r.top, math.Inf(1), r.top, false
 	width := r.pageWidth - r.left - r.right
+	header, footer := r.header, r.footer
+	headerBlocks, footerBlocks := r.headerBlocks, r.footerBlocks
+	if r.titlePage && r.pdf.PageNo() == r.sectionStartPage {
+		header, footer = r.firstHeader, r.firstFooter
+		headerBlocks, footerBlocks = r.firstHeaderBlocks, r.firstFooterBlocks
+	} else if r.evenAndOddHeaders && (r.pdf.PageNo()+r.pageNumberOffset)%2 == 0 {
+		header, footer = r.evenHeader, r.evenFooter
+		headerBlocks, footerBlocks = r.evenHeaderBlocks, r.evenFooterBlocks
+	}
 	headerY := r.headerDistance
-	for _, p := range r.header {
-		headerY = r.drawParagraph(p, r.left, headerY, width, false)
+	if headerBlocks != nil {
+		r.drawRunningBlocks(headerBlocks, r.left, headerY, width)
+	} else {
+		for _, p := range header {
+			headerY = r.drawParagraph(p, r.left, headerY, width, false)
+		}
 	}
 	footerHeight := 0.0
-	for _, p := range r.footer {
-		footerHeight += twips(p.Before + p.After)
-		for _, line := range r.lines(p, width) {
-			footerHeight += line.height
+	if footerBlocks != nil {
+		footerHeight = r.measureRunningBlocks(footerBlocks, width)
+	} else {
+		for _, p := range footer {
+			footerHeight += twips(p.Before + p.After)
+			for _, line := range r.lines(p, width) {
+				footerHeight += line.height
+			}
 		}
 	}
 	footerY := r.pageHeight - r.footerDistance - footerHeight
-	for _, p := range r.footer {
-		footerY = r.drawParagraph(p, r.left, footerY, width, false)
+	if footerBlocks != nil {
+		r.drawRunningBlocks(footerBlocks, r.left, footerY, width)
+	} else {
+		for _, p := range footer {
+			footerY = r.drawParagraph(p, r.left, footerY, width, false)
+		}
 	}
+}
+func (r *documentRenderer) measureRunningBlocks(blocks []docBlock, width float64) float64 {
+	height := 0.0
+	for _, block := range blocks {
+		if p := block.Paragraph; p != nil {
+			height += twips(p.Before+p.After) + paragraphBorderHeight(*p)
+			for _, line := range r.lines(*p, width) {
+				height += line.height
+			}
+		} else if block.Table != nil {
+			height += r.measureNestedTable(block.Table)
+		}
+	}
+	return height
+}
+func (r *documentRenderer) drawRunningBlocks(blocks []docBlock, x, y, width float64) float64 {
+	for _, block := range blocks {
+		if block.Paragraph != nil {
+			y = r.drawParagraph(*block.Paragraph, x, y, width, false)
+		} else if block.Table != nil {
+			y = r.drawNestedTable(block.Table, x, y, width, math.Inf(-1), math.Inf(1))
+		}
+	}
+	return y
+}
+func (r *documentRenderer) setRunningHeaders(sec docSection) {
+	r.header, r.footer = sec.Header, sec.Footer
+	r.firstHeader, r.firstFooter = sec.FirstHeader, sec.FirstFooter
+	r.evenHeader, r.evenFooter = sec.EvenHeader, sec.EvenFooter
+	r.headerBlocks, r.footerBlocks = sec.HeaderBlocks, sec.FooterBlocks
+	r.firstHeaderBlocks, r.firstFooterBlocks = sec.FirstHeaderBlocks, sec.FirstFooterBlocks
+	r.evenHeaderBlocks, r.evenFooterBlocks = sec.EvenHeaderBlocks, sec.EvenFooterBlocks
+	r.titlePage = sec.TitlePage
+}
+func (r *documentRenderer) setColumns(sec docSection) {
+	r.columnCount = sec.ColumnCount
+	if r.columnCount < 1 {
+		r.columnCount = 1
+	}
+	r.columnGap = twips(sec.ColumnGap)
+	if r.columnGap < 0 {
+		r.columnGap = 0
+	}
+	if r.pageWidth-r.left-r.right-float64(r.columnCount-1)*r.columnGap < float64(r.columnCount) {
+		r.columnCount = 1
+	}
+	r.columnSeparator = sec.ColumnSeparator
+	r.currentColumn, r.columnStart, r.columnLineTop, r.columnMax, r.columnHasContent = 0, r.y, math.Inf(1), r.y, false
+}
+func (r *documentRenderer) bodyWidth() float64 {
+	count := r.columnCount
+	if count < 1 {
+		count = 1
+	}
+	return (r.pageWidth - r.left - r.right - float64(count-1)*r.columnGap) / float64(count)
+}
+func (r *documentRenderer) bodyX() float64 {
+	return r.left + float64(r.currentColumn)*(r.bodyWidth()+r.columnGap)
+}
+func (r *documentRenderer) trackColumnContent(top, bottom float64) {
+	if r.columnCount < 2 || bottom <= top {
+		return
+	}
+	r.columnHasContent = true
+	r.columnLineTop = math.Min(r.columnLineTop, top)
+	r.columnMax = math.Max(r.columnMax, bottom)
+}
+func (r *documentRenderer) finishColumns(y float64) {
+	if r.pdf == nil || r.pdf.PageNo() == 0 {
+		return
+	}
+	if r.columnHasContent && r.columnCount > 1 && r.columnSeparator {
+		r.pdf.SetDrawColor(0, 0, 0)
+		r.pdf.SetLineWidth(0.5)
+		for i := 1; i < r.columnCount; i++ {
+			x := r.left + float64(i)*r.bodyWidth() + (float64(i)-0.5)*r.columnGap
+			r.pdf.Line(x, r.columnLineTop, x, math.Min(r.columnMax, r.bodyBottom()))
+		}
+	}
+	r.columnHasContent = false
+}
+func (r *documentRenderer) advanceFlow(y float64) {
+	if r.currentColumn+1 < r.columnCount {
+		r.currentColumn++
+		r.y = r.columnStart
+		return
+	}
+	r.newPage()
 }
 func (r *documentRenderer) setSection(sec docSection) {
 	if sec.PageWidth > 0 {
@@ -150,7 +314,7 @@ func (r *documentRenderer) setSection(sec docSection) {
 		r.pageHeight = twips(sec.PageHeight)
 	}
 	r.left, r.right, r.top, r.bottom = twips(sec.MarginLeft), twips(sec.MarginRight), twips(sec.MarginTop), twips(sec.MarginBottom)
-	r.header, r.footer = sec.Header, sec.Footer
+	r.setRunningHeaders(sec)
 	r.headerDistance, r.footerDistance = twips(sec.HeaderDistance), twips(sec.FooterDistance)
 }
 func (r *documentRenderer) measure(f fragment) float64 {
@@ -184,7 +348,7 @@ func (r *documentRenderer) finishFootnotes() {
 			r.drawParagraphRange(*block.Paragraph, r.left, y-part.offset, width, false, y, y+part.height)
 		}
 		if block.Table != nil {
-			r.drawNestedTable(block.Table, r.left, y-part.offset, y, y+part.height)
+			r.drawNestedTable(block.Table, r.left, y-part.offset, width, y, y+part.height)
 		}
 		y += part.height
 	}
@@ -199,7 +363,7 @@ func (r *documentRenderer) footnoteSlices(id string, width float64) ([]footnoteS
 			lines := r.lines(*p, width)
 			first, last := -1, -1
 			for i, line := range lines {
-				if !line.pageBreak {
+				if !line.pageBreak && !line.columnBreak {
 					if first < 0 {
 						first = i
 					}
@@ -207,16 +371,16 @@ func (r *documentRenderer) footnoteSlices(id string, width float64) ([]footnoteS
 				}
 			}
 			for i, line := range lines {
-				if line.pageBreak {
+				if line.pageBreak || line.columnBreak {
 					result = append(result, footnoteSlice{id: id, block: index, offset: offset, width: width, pageBreak: true})
 					continue
 				}
 				h := line.height
 				if i == first {
-					h += twips(p.Before)
+					h += twips(p.Before) + paragraphBorderExtent(p.TopBorder)
 				}
 				if i == last {
-					h += twips(p.After) + paragraphBorderHeight(*p)
+					h += twips(p.After) + paragraphBorderExtent(p.BottomBorder)
 				}
 				if h > 0 {
 					result = append(result, footnoteSlice{id: id, block: index, offset: offset, height: h, width: width})
@@ -228,7 +392,7 @@ func (r *documentRenderer) footnoteSlices(id string, width float64) ([]footnoteS
 			walkTableParagraphs(block.Table, func(p *docParagraph) {
 				breakInCell = breakInCell || p.PageBreakBefore
 				for _, run := range p.Runs {
-					breakInCell = breakInCell || run.PageBreak
+					breakInCell = breakInCell || run.PageBreak || run.ColumnBreak
 				}
 			})
 			if breakInCell {
@@ -239,7 +403,7 @@ func (r *documentRenderer) footnoteSlices(id string, width float64) ([]footnoteS
 			for _, row := range r.planTableRows(block.Table, 0) {
 				for _, cell := range row.cells {
 					content, start := cell.contentAndOffset(row.height)
-					r.collectCellIntervals(content, math.Max(cell.w-10.8, 1), offset+start, &intervals)
+					r.collectCellIntervals(content, cell.contentWidth(content), offset+start, &intervals)
 				}
 				offset += row.height
 				boundaries = append(boundaries, offset)
@@ -412,22 +576,55 @@ func (r *documentRenderer) lines(p docParagraph, width float64) []textLine {
 		}
 		return math.Max(1, w)
 	}
-	tabWidth := func() float64 {
+	tabWidth := func(following float64) float64 {
 		position := twips(p.Left) + line.width
 		if first && p.NumberLabel == "" {
 			position += twips(p.FirstLine)
 		}
 		next := math.Inf(1)
+		alignment := "left"
 		for _, stop := range p.Tabs {
 			v := twips(stop)
 			if v > position+0.001 && v < next {
 				next = v
+				alignment = p.TabAlign[stop]
 			}
 		}
 		if math.IsInf(next, 1) {
 			next = (math.Floor(position/36) + 1) * 36
 		}
-		return next - position
+		switch alignment {
+		case "right", "end":
+			next -= following
+		case "center":
+			next -= following / 2
+		}
+		return math.Max(0, next-position)
+	}
+	followingWidth := func(runIndex, offset int) float64 {
+		var runs []docRun
+		for i := runIndex; i < len(p.Runs); i++ {
+			run := p.Runs[i]
+			if i == runIndex {
+				run.Text = run.Text[offset:]
+			}
+			if run.PageBreak || run.ColumnBreak {
+				break
+			}
+			end := strings.IndexAny(run.Text, "\t\n")
+			if end >= 0 {
+				run.Text = run.Text[:end]
+			}
+			runs = append(runs, run)
+			if end >= 0 {
+				break
+			}
+		}
+		measured := r.lines(docParagraph{Runs: runs}, 1000000)
+		if len(measured) == 0 {
+			return 0
+		}
+		return measured[0].width
 	}
 
 	flush := func() {
@@ -458,22 +655,27 @@ func (r *documentRenderer) lines(p docParagraph, width float64) []textLine {
 		line = textLine{}
 		first = false
 	}
-	for _, run := range p.Runs {
+	for runIndex, run := range p.Runs {
 		if run.Bookmark != "" {
 			line.parts = append(line.parts, fragment{bookmark: run.Bookmark})
 			continue
 		}
 		if run.PageNumber {
-			run.Text = strconv.Itoa(r.pdf.PageNo())
+			run.Text = r.displayedPageNumber(run.FieldFormat)
 		}
 		if run.TotalPages {
-			run.Text = "{nb}"
+			r.totalPagesUsed = true
+			if r.totalPages > 0 {
+				run.Text = formatNumber(r.totalPages, run.FieldFormat)
+			} else {
+				run.Text = "{nb}"
+			}
 		}
-		if run.PageBreak {
+		if run.PageBreak || run.ColumnBreak {
 			if len(line.parts) > 0 {
 				flush()
 			}
-			lines = append(lines, textLine{pageBreak: true})
+			lines = append(lines, textLine{pageBreak: run.PageBreak, columnBreak: run.ColumnBreak})
 			continue
 		}
 		if run.ImageID != "" {
@@ -487,16 +689,18 @@ func (r *documentRenderer) lines(p docParagraph, width float64) []textLine {
 			if w <= 0 || h <= 0 {
 				continue
 			}
-			if w > available() {
-				h *= available() / w
-				w = available()
+			layoutWidth, layoutHeight := rotatedImageBounds(w, h, run.ImageRotation)
+			if layoutWidth > available() {
+				scale := available() / layoutWidth
+				w, h = w*scale, h*scale
+				layoutWidth, layoutHeight = rotatedImageBounds(w, h, run.ImageRotation)
 			}
-			if line.width > 0 && line.width+w > available() {
+			if line.width > 0 && line.width+layoutWidth > available() {
 				flush()
 			}
-			line.parts = append(line.parts, fragment{width: w, image: run.ImageData, imageType: run.ImageType, imageHeight: h, link: run.Link})
-			line.width += w
-			line.height = math.Max(line.height, h)
+			line.parts = append(line.parts, fragment{width: layoutWidth, imageWidth: w, image: run.ImageData, imageType: run.ImageType, imageHeight: h, imageLayoutHeight: layoutHeight, imageCrop: run.ImageCrop, imageFlip: run.ImageFlip, imageRotation: run.ImageRotation, imageStroke: run.ImageStroke, link: run.Link})
+			line.width += layoutWidth
+			line.height = math.Max(line.height, layoutHeight)
 			continue
 		}
 		style := ""
@@ -519,8 +723,10 @@ func (r *documentRenderer) lines(p docParagraph, width float64) []textLine {
 			fontSize = size * 0.65
 			baselineShift = size * 0.18
 		}
+		textOffset := 0
 		for _, segment := range splitEmoji(run.Text) {
 			if segment.emoji {
+				textOffset += len(segment.text)
 				glyph, err := emojiImage(segment.text)
 				if err != nil {
 					r.pdf.SetError(err)
@@ -537,11 +743,12 @@ func (r *documentRenderer) lines(p docParagraph, width float64) []textLine {
 			}
 			for _, casePart := range splitSmallCaps(segment.text, run.SmallCaps && !run.Caps) {
 				for _, token := range tokenize(casePart.text) {
+					textOffset += len(token)
 					if token == "\n" {
 						flush()
 						continue
 					}
-					f := fragment{text: token, family: fontFamily(run.Font), style: style, size: fontSize, link: run.Link, underline: run.Underline || run.Link != "", color: run.Color, strike: run.Strike, highlight: run.Highlight, baselineShift: baselineShift, characterSpacing: twips(run.CharacterSpacing), footnoteID: run.FootnoteID}
+					f := fragment{text: token, family: fontFamily(run.Font), style: style, size: fontSize, link: run.Link, underline: run.Underline || run.Link != "", color: run.Color, strike: run.Strike, highlight: run.Highlight, baselineShift: baselineShift, characterSpacing: twips(run.CharacterSpacing), footnoteID: run.FootnoteID, pageNumber: run.PageNumber, pageNumberFormat: run.FieldFormat}
 					if run.Caps || casePart.small {
 						f.text = strings.ToUpper(token)
 						if f.text != token {
@@ -553,21 +760,21 @@ func (r *documentRenderer) lines(p docParagraph, width float64) []textLine {
 					}
 					if token == "\t" {
 						f.tab = true
-						f.width = tabWidth()
+						f.width = tabWidth(followingWidth(runIndex, textOffset))
 					} else {
 						f.width = r.measure(f)
 					}
 					if line.width > 0 && line.width+f.width > available() && (strings.TrimSpace(token) != "" || f.tab) {
 						flush()
 						if f.tab {
-							f.width = tabWidth()
+							f.width = tabWidth(followingWidth(runIndex, textOffset))
 						}
 					}
 
 					if len(line.parts) == 0 && !f.tab && strings.TrimSpace(token) == "" {
 						continue
 					}
-					if !f.tab && f.width > available() && strings.TrimSpace(token) != "" {
+					if !f.tab && !f.pageNumber && f.width > available() && strings.TrimSpace(token) != "" {
 						graphemes := uniseg.NewGraphemes(token)
 						var source, visible strings.Builder
 						chunkWidth := 0.0
@@ -647,6 +854,52 @@ type floatingImage struct {
 	pageHeight, x, y, width, height float64
 	data                            []byte
 	imageType                       string
+	crop                            [4]int
+	flip                            [2]bool
+	rotation                        float64
+	stroke                          *imageStroke
+}
+
+func (r *documentRenderer) drawImage(name string, opts fpdf.ImageOptions, x, y, width, height float64, crop [4]int, flip [2]bool, rotation float64, stroke *imageStroke) {
+	if flip[0] {
+		crop[0], crop[2] = crop[2], crop[0]
+	}
+	if flip[0] || flip[1] || rotation != 0 {
+		xScale, yScale := 100.0, 100.0
+		if flip[0] {
+			xScale = -100
+		}
+		if flip[1] {
+			yScale = -100
+		}
+		r.pdf.TransformBegin()
+		if rotation != 0 {
+			r.pdf.TransformRotate(-rotation, x+width/2, y+height/2)
+		}
+		r.pdf.TransformScale(xScale, yScale, x+width/2, y+height/2)
+		defer r.pdf.TransformEnd()
+	}
+	horizontal := 1 - float64(crop[0])/100000 - float64(crop[2])/100000
+	vertical := 1 - float64(crop[1])/100000 - float64(crop[3])/100000
+	if crop == [4]int{} || horizontal <= 0 || vertical <= 0 {
+		r.pdf.ImageOptions(name, x, y, width, height, false, opts, 0, "")
+	} else {
+		r.pdf.ClipRect(x, y, width, height, false)
+		fullWidth, fullHeight := width/horizontal, height/vertical
+		r.pdf.ImageOptions(name, x-float64(crop[0])/100000*fullWidth, y-float64(crop[1])/100000*fullHeight, fullWidth, fullHeight, false, opts, 0, "")
+		r.pdf.ClipEnd()
+	}
+	if stroke != nil {
+		color := strings.TrimPrefix(strings.Split(strings.TrimSpace(stroke.Color), " ")[0], "#")
+		value, err := strconv.ParseUint(color, 16, 24)
+		if err != nil || len(color) != 6 {
+			value = 0
+		}
+		r.pdf.SetDrawColor(int(value>>16), int(value>>8&255), int(value&255))
+		r.pdf.SetLineWidth(stroke.Width)
+		r.pdf.Rect(x, y, width, height, "D")
+		r.pdf.SetDrawColor(0, 0, 0)
+	}
 }
 
 func (r *documentRenderer) drawFloating(img floatingImage) {
@@ -656,7 +909,7 @@ func (r *documentRenderer) drawFloating(img floatingImage) {
 	// SetPage does not change FPDF's current page-height state; compensate when
 	// appending a foreground object to a page of another size.
 	adjustedY := img.y + r.pageHeight - img.pageHeight
-	r.pdf.ImageOptions(name, img.x, adjustedY, img.width, img.height, false, opts, 0, "")
+	r.drawImage(name, opts, img.x, adjustedY, img.width, img.height, img.crop, img.flip, img.rotation, img.stroke)
 }
 func (r *documentRenderer) placeFloating(run docRun, paragraphX, paragraphY, paragraphWidth, lineHeight float64) {
 	a := run.Anchor
@@ -695,6 +948,7 @@ func (r *documentRenderer) placeFloating(run docRun, paragraphX, paragraphY, par
 		x += (xWidth - run.ImageWidth) / 2
 	case "right", "outside":
 		x += xWidth - run.ImageWidth
+	case "left", "inside":
 	default:
 		x += a.OffsetX
 	}
@@ -703,10 +957,11 @@ func (r *documentRenderer) placeFloating(run docRun, paragraphX, paragraphY, par
 		y += (yHeight - run.ImageHeight) / 2
 	case "bottom", "outside":
 		y += yHeight - run.ImageHeight
+	case "top", "inside":
 	default:
 		y += a.OffsetY
 	}
-	img := floatingImage{page: r.pdf.PageNo(), pageHeight: r.pageHeight, x: x, y: y, width: run.ImageWidth, height: run.ImageHeight, data: run.ImageData, imageType: run.ImageType}
+	img := floatingImage{page: r.pdf.PageNo(), pageHeight: r.pageHeight, x: x, y: y, width: run.ImageWidth, height: run.ImageHeight, data: run.ImageData, imageType: run.ImageType, crop: run.ImageCrop, flip: run.ImageFlip, rotation: run.ImageRotation, stroke: run.ImageStroke}
 	r.addLink(run.Link, x, y, run.ImageWidth, run.ImageHeight)
 	if a.Behind {
 		r.drawFloating(img)
@@ -739,14 +994,64 @@ func (r *documentRenderer) drawParagraphRange(p docParagraph, x, y, width float6
 	if p.PageBreakBefore && breakPages {
 		r.newPage()
 		y = r.y
+		x = r.bodyX()
 	}
 	y += twips(p.Before)
-	for _, shape := range p.Shapes {
-		if y+shape.Top < clipTop || y+shape.Top >= clipBottom {
-			continue
+	drawShapes := func(anchorY float64) {
+		for _, shape := range p.Shapes {
+			if anchorY+shape.Top < clipTop || anchorY+shape.Top >= clipBottom {
+				continue
+			}
+			if shape.Kind != "" && shape.Kind != "line" {
+				if shape.NoStroke && shape.NoFill {
+					continue
+				}
+				color := strings.TrimPrefix(strings.Split(strings.TrimSpace(shape.Fill), " ")[0], "#")
+				value, err := strconv.ParseUint(color, 16, 24)
+				if err != nil || len(color) != 6 {
+					value = 0xffffff
+				}
+				r.pdf.SetFillColor(int(value>>16), int(value>>8&255), int(value&255))
+				stroke := strings.TrimPrefix(strings.Split(strings.TrimSpace(shape.Stroke), " ")[0], "#")
+				if value, err := strconv.ParseUint(stroke, 16, 24); err == nil && len(stroke) == 6 {
+					r.pdf.SetDrawColor(int(value>>16), int(value>>8&255), int(value&255))
+				} else {
+					r.pdf.SetDrawColor(0, 0, 0)
+				}
+				strokeWidth := shape.StrokeWidth
+				if strokeWidth <= 0 {
+					strokeWidth = 0.75
+				}
+				r.pdf.SetLineWidth(strokeWidth)
+				style := "FD"
+				if shape.NoStroke {
+					style = "F"
+				} else if shape.NoFill {
+					style = "D"
+				}
+				sx, sy, w, h := x+shape.Left, anchorY+shape.Top, shape.Width, shape.Height
+				switch shape.Kind {
+				case "rect":
+					r.pdf.Rect(sx, sy, w, h, style)
+				case "roundTop":
+					r.pdf.RoundedRect(sx, sy, w, h, math.Min(w, h)*0.167, "12", style)
+				case "smiley":
+					r.pdf.Ellipse(sx+w/2, sy+h/2, w/2, h/2, 0, style)
+					r.pdf.Ellipse(sx+w*0.34, sy+h*0.36, w*0.05, h*0.055, 0, "D")
+					r.pdf.Ellipse(sx+w*0.66, sy+h*0.36, w*0.05, h*0.055, 0, "D")
+					r.pdf.Curve(sx+w*0.22, sy+h*0.68, sx+w*0.50, sy+h*0.93, sx+w*0.78, sy+h*0.68, "D")
+				case "triangle":
+					r.pdf.Polygon([]fpdf.PointType{{X: sx + w/2, Y: sy}, {X: sx + w, Y: sy + h}, {X: sx, Y: sy + h}}, style)
+				case "diamond":
+					r.pdf.Polygon([]fpdf.PointType{{X: sx + w/2, Y: sy}, {X: sx + w, Y: sy + h/2}, {X: sx + w/2, Y: sy + h}, {X: sx, Y: sy + h/2}}, style)
+				case "arrow":
+					r.pdf.Polygon([]fpdf.PointType{{X: sx, Y: sy + h/4}, {X: sx + w*0.65, Y: sy + h/4}, {X: sx + w*0.65, Y: sy}, {X: sx + w, Y: sy + h/2}, {X: sx + w*0.65, Y: sy + h}, {X: sx + w*0.65, Y: sy + h*0.75}, {X: sx, Y: sy + h*0.75}}, style)
+				}
+				continue
+			}
+			r.pdf.SetLineWidth(0.5)
+			r.pdf.Line(x+shape.Left, anchorY+shape.Top, x+shape.Left+shape.Width, anchorY+shape.Top+shape.Height)
 		}
-		r.pdf.SetLineWidth(0.5)
-		r.pdf.Line(x+shape.Left, y+shape.Top, x+shape.Left+shape.Width, y+shape.Top+shape.Height)
 	}
 	lines := r.lines(p, width)
 	if p.KeepLines && breakPages {
@@ -754,31 +1059,103 @@ func (r *documentRenderer) drawParagraphRange(p docParagraph, x, y, width float6
 		explicitBreak := false
 		for _, line := range lines {
 			total += line.height
-			if line.pageBreak {
+			if line.pageBreak || line.columnBreak {
 				explicitBreak = true
 			}
 		}
 		usable := r.bodyBottom() - r.top
 		if !explicitBreak && total <= usable && y+total > r.bodyBottom() && y > r.top {
-			r.newPage()
+			r.advanceFlow(y)
 			y = r.y
+			x = r.bodyX()
 		}
 	}
+	topHeight := paragraphBorderExtent(p.TopBorder)
+	if breakPages && topHeight > 0 && len(lines) > 0 && y+topHeight+lines[0].height > r.bodyBottom() && y > r.top {
+		r.advanceFlow(y)
+		y = r.y
+		x = r.bodyX()
+	}
+	leftEdge, rightEdge := x+twips(p.Left), x+width-twips(p.Right)
+	if p.LeftBorder.Enabled {
+		leftEdge -= float64(p.LeftBorder.Space)
+	}
+	if p.RightBorder.Enabled {
+		rightEdge += float64(p.RightBorder.Space)
+	}
+	sideStart := y
+	drawSides := func(end float64) {
+		top, bottom := math.Max(sideStart, clipTop), math.Min(end, clipBottom)
+		if bottom <= top {
+			return
+		}
+		if p.LeftBorder.Enabled {
+			r.drawBorder(p.LeftBorder, leftEdge, top, leftEdge, bottom, 1.5)
+		}
+		if p.RightBorder.Enabled {
+			r.drawBorder(p.RightBorder, rightEdge, top, rightEdge, bottom, 1.5)
+		}
+	}
+	if p.TopBorder.Enabled && y >= clipTop && y < clipBottom {
+		r.drawBorder(p.TopBorder, leftEdge, y, rightEdge, y, 1.5)
+	}
+	y += topHeight
 	for i, line := range lines {
-		if line.pageBreak {
+		if line.pageBreak || line.columnBreak {
+			if i == 0 {
+				drawShapes(y - topHeight)
+			}
 			if breakPages {
-				r.newPage()
+				drawSides(y)
+				oldX := x
+				if line.columnBreak {
+					r.advanceFlow(y)
+				} else {
+					r.newPage()
+				}
 				y = r.y
+				x = r.bodyX()
+				leftEdge, rightEdge = leftEdge+x-oldX, rightEdge+x-oldX
+				sideStart = y
 			}
 			continue
 		}
 		if breakPages && y+line.height > r.bodyBottom() {
-			r.newPage()
+			drawSides(y)
+			oldX := x
+			r.advanceFlow(y)
 			y = r.y
+			x = r.bodyX()
+			leftEdge, rightEdge = leftEdge+x-oldX, rightEdge+x-oldX
+			sideStart = y
+		}
+		if i == 0 {
+			drawShapes(y - topHeight)
 		}
 		if y < clipTop-0.0001 || y >= clipBottom-0.0001 {
 			y += line.height
 			continue
+		}
+		if breakPages && len(line.parts) > 0 {
+			r.trackColumnContent(y, y+line.height)
+		}
+		for index := range line.parts {
+			part := &line.parts[index]
+			if part.pageNumber {
+				oldWidth := part.width
+				part.text = r.displayedPageNumber(part.pageNumberFormat)
+				part.width = r.measure(*part)
+				line.width += part.width - oldWidth
+			}
+		}
+		if len(p.Fill) == 6 {
+			if color, err := strconv.ParseUint(p.Fill, 16, 24); err == nil {
+				top, bottom := math.Max(y, clipTop), math.Min(y+line.height, clipBottom)
+				if bottom > top {
+					r.pdf.SetFillColor(int(color>>16), int(color>>8&255), int(color&255))
+					r.pdf.Rect(x+twips(p.Left), top, math.Max(0, width-twips(p.Left+p.Right)), bottom-top, "F")
+				}
+			}
 		}
 		if i == 0 {
 			for _, run := range p.Runs {
@@ -832,7 +1209,7 @@ func (r *documentRenderer) drawParagraphRange(p docParagraph, x, y, width float6
 		}
 		extra := justificationExtra(line, available, (p.Align == "both" || p.Align == "distribute") && i < len(lines)-1)
 		for _, part := range line.parts {
-			if part.footnoteID != "" {
+			if part.footnoteID != "" && !r.repeatingTableHeader {
 				page := r.pdf.PageNo()
 				ids := r.pageFootnotes[page]
 				seen := false
@@ -872,9 +1249,21 @@ func (r *documentRenderer) drawParagraphRange(p docParagraph, x, y, width float6
 					r.setFont(fragment{family: "LiberationSerif", size: part.size})
 					r.pdf.Text(left, y+line.baseline, "\u200b")
 				}
-				imageY := y + line.height - part.imageHeight + part.baselineShift
-				r.pdf.ImageOptions(name, left, imageY, imageWidth, part.imageHeight, false, opts, 0, "")
-				r.addLink(part.link, left, imageY, imageWidth, part.imageHeight)
+				layoutHeight := part.imageLayoutHeight
+				if layoutHeight <= 0 {
+					layoutHeight = part.imageHeight
+				}
+				imageX := left
+				if part.imageRotation != 0 {
+					imageX += (part.width - imageWidth) / 2
+				}
+				imageY := y + line.height - (layoutHeight+part.imageHeight)/2 + part.baselineShift
+				r.drawImage(name, opts, imageX, imageY, imageWidth, part.imageHeight, part.imageCrop, part.imageFlip, part.imageRotation, part.imageStroke)
+				linkWidth := imageWidth
+				if part.imageRotation != 0 {
+					linkWidth = part.width
+				}
+				r.addLink(part.link, left, y+line.height-layoutHeight+part.baselineShift, linkWidth, layoutHeight)
 				if part.actualText != "" {
 					r.pdf.RawWriteStr("EMC\n")
 				}
@@ -939,21 +1328,31 @@ func (r *documentRenderer) drawParagraphRange(p docParagraph, x, y, width float6
 			borderWidth = 0.5
 		}
 		if lineY >= clipTop && lineY < clipBottom {
-			r.drawBorder(border, x, lineY, x+width, lineY)
+			r.drawBorder(border, leftEdge, lineY, rightEdge, lineY, 1.5)
+		}
+		if border.Style == "double" {
+			borderWidth *= 3
 		}
 		y += float64(border.Space) + borderWidth
 	}
+	drawSides(y)
 	return y + twips(p.After)
 }
 func paragraphBorderHeight(p docParagraph) float64 {
-	if !p.BottomBorder.Enabled {
+	return paragraphBorderExtent(p.TopBorder) + paragraphBorderExtent(p.BottomBorder)
+}
+func paragraphBorderExtent(border docBorder) float64 {
+	if !border.Enabled {
 		return 0
 	}
-	width := float64(p.BottomBorder.Size) / 8
+	width := float64(border.Size) / 8
 	if width <= 0 {
 		width = 0.5
 	}
-	return float64(p.BottomBorder.Space) + width
+	if border.Style == "double" {
+		width *= 3
+	}
+	return float64(border.Space) + width
 }
 
 type tableCellPlacement struct {
@@ -978,6 +1377,50 @@ type tableRowPlan struct {
 	tableHasOverrides bool
 }
 type lineInterval struct{ start, end float64 }
+
+func resolvedCellMargins(cell *docCell) cellMargins {
+	if cell.Margins != nil {
+		return *cell.Margins
+	}
+	return cellMargins{left: 108, right: 108}
+}
+func tableLeftMargin(t *docTable) float64 {
+	if t.Margins != nil {
+		return twips(t.Margins.left)
+	}
+	return 5.4
+}
+func (r *documentRenderer) tableX(t *docTable, x, available float64) float64 {
+	width := 0.0
+	for _, w := range t.Grid {
+		width += twips(w)
+	}
+	if width <= 0 {
+		for _, row := range t.Rows {
+			rowWidth := 0.0
+			for _, cell := range row.Cells {
+				rowWidth += twips(cell.Width)
+			}
+			width = math.Max(width, rowWidth)
+		}
+	}
+	switch t.Align {
+	case "center":
+		return x + (available-width)/2
+	case "right", "end":
+		return x + available - width
+	default:
+		x += twips(t.Indent)
+		if !r.modernTableAlignment {
+			x -= tableLeftMargin(t)
+		}
+		return x
+	}
+}
+func (p *tableCellPlacement) contentWidth(cell *docCell) float64 {
+	m := resolvedCellMargins(cell)
+	return math.Max(p.w-twips(m.left+m.right), 1)
+}
 
 func (r *documentRenderer) measureCellContent(cell *docCell, width float64) float64 {
 	var height float64
@@ -1008,11 +1451,18 @@ func (r *documentRenderer) tableRowLayout(t *docTable, row *docRow, x float64) (
 		if w <= 0 {
 			w = twips(cell.Width)
 		}
-		h := r.measureCellContent(&cell, math.Max(w-10.8, 1))
+		m := resolvedCellMargins(&cell)
+		h := r.measureCellContent(&cell, math.Max(w-twips(m.left+m.right), 1)) + twips(m.top+m.bottom)
 		cells = append(cells, tableCellPlacement{cell: cell, x: x, w: w, h: h, column: grid})
 		height = math.Max(height, h)
 		x += w
 		grid += cell.Span
+	}
+	for i := range t.Rows {
+		if row == &t.Rows[i] {
+			height += tableRowBorderAllowance(t, i)
+			break
+		}
 	}
 	if row.Height > 0 {
 		switch row.HeightRule {
@@ -1027,6 +1477,37 @@ func (r *documentRenderer) tableRowLayout(t *docTable, row *docRow, x float64) (
 		cells[len(cells)-1].last = true
 	}
 	return cells, height
+}
+func tableRowBorderAllowance(t *docTable, index int) float64 {
+	width := func(tableEdge, cellEdge string) float64 {
+		fallback, ok := t.BorderEdges[tableEdge]
+		if !ok {
+			fallback = docBorder{Enabled: t.BorderDefault || (t.BorderEdges == nil && t.Borders), Size: 4}
+		}
+		maxWidth := 0.0
+		for _, cell := range t.Rows[index].Cells {
+			border, exists := cell.BorderEdges[cellEdge]
+			if !exists {
+				border = fallback
+			}
+			if border.Enabled {
+				lineWidth := float64(border.Size) / 8
+				if lineWidth <= 0 {
+					lineWidth = 0.5
+				}
+				maxWidth = math.Max(maxWidth, lineWidth)
+			}
+		}
+		return maxWidth
+	}
+	top, bottom := "insideH", "insideH"
+	if index == 0 {
+		top = "top"
+	}
+	if index == len(t.Rows)-1 {
+		bottom = "bottom"
+	}
+	return (width(top, "top") + width(bottom, "bottom")) / 2
 }
 func (r *documentRenderer) planTableRows(t *docTable, x float64) []tableRowPlan {
 	plans := make([]tableRowPlan, len(t.Rows))
@@ -1093,9 +1574,13 @@ func (r *documentRenderer) planTableRows(t *docTable, x float64) []tableRowPlan 
 func (p *tableCellPlacement) contentAndOffset(rowHeight float64) (*docCell, float64) {
 	if p.merge != nil {
 		g := p.merge
-		return &g.cell, cellVerticalOffset(g.cell.VerticalAlign, g.height, g.contentHeight) - p.mergeOffset
+		m := resolvedCellMargins(&g.cell)
+		padding := twips(m.top + m.bottom)
+		return &g.cell, twips(m.top) + cellVerticalOffset(g.cell.VerticalAlign, g.height-padding, g.contentHeight-padding) - p.mergeOffset
 	}
-	return &p.cell, cellVerticalOffset(p.cell.VerticalAlign, rowHeight, p.h)
+	m := resolvedCellMargins(&p.cell)
+	padding := twips(m.top + m.bottom)
+	return &p.cell, twips(m.top) + cellVerticalOffset(p.cell.VerticalAlign, rowHeight-padding, p.h-padding)
 }
 func (r *documentRenderer) fillCell(cell tableCellPlacement, top, height float64) {
 	color := cell.cell.Fill
@@ -1148,7 +1633,7 @@ func resolveCellBorder(a docBorder, hasA bool, b docBorder, hasB bool, fallback 
 	return a
 }
 
-func (r *documentRenderer) drawBorder(b docBorder, x1, y1, x2, y2 float64) {
+func (r *documentRenderer) drawBorder(b docBorder, x1, y1, x2, y2, doubleShift float64) {
 	if !b.Enabled {
 		return
 	}
@@ -1162,12 +1647,13 @@ func (r *documentRenderer) drawBorder(b docBorder, x1, y1, x2, y2 float64) {
 	}
 	r.pdf.SetDrawColor(red, green, blue)
 	if b.Style == "double" {
-		stroke := math.Max(width/3, 0.2)
-		offset := width / 3
+		stroke := width
+		offset := width
 		dx, dy := x2-x1, y2-y1
 		length := math.Hypot(dx, dy)
 		if length > 0 {
 			nx, ny := -dy/length*offset, dx/length*offset
+			x1, y1, x2, y2 = x1+nx*doubleShift, y1+ny*doubleShift, x2+nx*doubleShift, y2+ny*doubleShift
 			r.pdf.SetLineWidth(stroke)
 			r.pdf.Line(x1+nx, y1+ny, x2+nx, y2+ny)
 			r.pdf.Line(x1-nx, y1-ny, x2-nx, y2-ny)
@@ -1177,13 +1663,13 @@ func (r *documentRenderer) drawBorder(b docBorder, x1, y1, x2, y2 float64) {
 		var pattern []float64
 		switch b.Style {
 		case "dotted":
-			pattern = []float64{width, 2 * width}
+			pattern = []float64{0.5, 1}
 		case "dashed", "dashSmallGap":
-			pattern = []float64{4 * width, 2 * width}
+			pattern = []float64{8, 2.5}
 		case "dotDash":
-			pattern = []float64{4 * width, 2 * width, width, 2 * width}
+			pattern = []float64{8, 2.5, 2.5, 2.5}
 		case "dotDotDash":
-			pattern = []float64{4 * width, 2 * width, width, 2 * width, width, 2 * width}
+			pattern = []float64{8, 2.5, 2.5, 2.5, 2.5, 2.5}
 		}
 		if len(pattern) > 0 {
 			r.pdf.SetDashPattern(pattern, 0)
@@ -1234,7 +1720,7 @@ func (r *documentRenderer) drawTableCellBorders(t *docTable, plan tableRowPlan, 
 		right = "right"
 	}
 	if cell.first {
-		draw(cellEdge("left", left), cell.x, top, cell.x, top+height)
+		draw(cellEdge("left", left), cell.x, top, cell.x, top+height, 1.5)
 	}
 	rightBorder := cellEdge("right", right)
 	if !cell.last {
@@ -1247,7 +1733,11 @@ func (r *documentRenderer) drawTableCellBorders(t *docTable, plan tableRowPlan, 
 			}
 		}
 	}
-	draw(rightBorder, cell.x+cell.w, top, cell.x+cell.w, top+height)
+	rightShift := 0.0
+	if cell.last {
+		rightShift = -1.5
+	}
+	draw(rightBorder, cell.x+cell.w, top, cell.x+cell.w, top+height, rightShift)
 	firstMerge := cell.merge == nil || cell.mergeOffset == 0
 	lastMerge := cell.merge == nil || cell.mergeOffset+plan.height >= cell.merge.height-0.0001
 	if rowOffset <= 0.0001 && firstMerge {
@@ -1256,7 +1746,7 @@ func (r *documentRenderer) drawTableCellBorders(t *docTable, plan tableRowPlan, 
 			name = "top"
 		}
 		if plan.index == 0 {
-			draw(cellEdge("top", name), cell.x, top, cell.x+cell.w, top)
+			draw(cellEdge("top", name), cell.x, top, cell.x+cell.w, top, -1.5)
 		} else {
 			start, end := cell.x, cell.x+cell.w
 			cursor := start
@@ -1266,7 +1756,7 @@ func (r *documentRenderer) drawTableCellBorders(t *docTable, plan tableRowPlan, 
 					continue
 				}
 				if left > cursor {
-					draw(cellEdge("top", name), cursor, top, left, top)
+					draw(cellEdge("top", name), cursor, top, left, top, 0)
 				}
 				a, hasA := cell.cell.BorderEdges["top"]
 				b, hasB := previous.cell.BorderEdges["bottom"]
@@ -1274,16 +1764,16 @@ func (r *documentRenderer) drawTableCellBorders(t *docTable, plan tableRowPlan, 
 					cursor = right
 					continue
 				}
-				draw(resolveCellBorder(a, hasA, b, hasB, edge(name)), left, top, right, top)
+				draw(resolveCellBorder(a, hasA, b, hasB, edge(name)), left, top, right, top, 0)
 				cursor = right
 			}
 			if cursor < end {
-				draw(cellEdge("top", name), cursor, top, end, top)
+				draw(cellEdge("top", name), cursor, top, end, top, 0)
 			}
 		}
 	}
 	if plan.index == plan.total-1 && lastMerge && rowOffset+height >= plan.height-0.0001 {
-		draw(cellEdge("bottom", "bottom"), cell.x, top+height, cell.x+cell.w, top+height)
+		draw(cellEdge("bottom", "bottom"), cell.x, top+height, cell.x+cell.w, top+height, 1.5)
 	}
 	r.pdf.SetDrawColor(0, 0, 0)
 }
@@ -1323,20 +1813,20 @@ func (r *documentRenderer) collectCellIntervals(cell *docCell, width, start floa
 	y := start
 	for _, block := range cellContent(cell) {
 		if p := block.Paragraph; p != nil {
-			y += twips(p.Before)
+			y += twips(p.Before) + paragraphBorderExtent(p.TopBorder)
 			for _, line := range r.lines(*p, width) {
 				if line.height > 0 {
 					*intervals = append(*intervals, lineInterval{y, y + line.height})
 				}
 				y += line.height
 			}
-			y += twips(p.After) + paragraphBorderHeight(*p)
+			y += twips(p.After) + paragraphBorderExtent(p.BottomBorder)
 		} else if t := block.Table; t != nil {
 			for _, plan := range r.planTableRows(t, 0) {
 				for _, cell := range plan.cells {
 					content, offset := cell.contentAndOffset(plan.height)
 					var spans []lineInterval
-					r.collectCellIntervals(content, math.Max(cell.w-10.8, 1), y+offset, &spans)
+					r.collectCellIntervals(content, cell.contentWidth(content), y+offset, &spans)
 					for _, span := range spans {
 						if span.start < y+plan.height && span.end > y {
 							*intervals = append(*intervals, span)
@@ -1354,13 +1844,13 @@ func (r *documentRenderer) drawCellContent(cell *docCell, x, y, width, clipTop, 
 		if block.Paragraph != nil {
 			y = r.drawParagraphRange(*block.Paragraph, x, y, width, false, clipTop, clipBottom)
 		} else if block.Table != nil {
-			y = r.drawNestedTable(block.Table, x, y, clipTop, clipBottom)
+			y = r.drawNestedTable(block.Table, x, y, width, clipTop, clipBottom)
 		}
 	}
 	return y
 }
-func (r *documentRenderer) drawNestedTable(t *docTable, x, y, clipTop, clipBottom float64) float64 {
-	x += twips(t.Indent) - 5.4
+func (r *documentRenderer) drawNestedTable(t *docTable, x, y, width, clipTop, clipBottom float64) float64 {
+	x = r.tableX(t, x, width)
 	for _, plan := range r.planTableRows(t, x) {
 		cells, h := plan.cells, plan.height
 		top, bottom := math.Max(y, clipTop), math.Min(y+h, clipBottom)
@@ -1374,7 +1864,8 @@ func (r *documentRenderer) drawNestedTable(t *docTable, x, y, clipTop, clipBotto
 				if plan.exact {
 					r.pdf.ClipRect(cell.x, top, cell.w, bottom-top, false)
 				}
-				r.drawCellContent(content, cell.x+5.4, y+offset, math.Max(cell.w-10.8, 1), top, bottom)
+				m := resolvedCellMargins(content)
+				r.drawCellContent(content, cell.x+twips(m.left), y+offset, cell.contentWidth(content), top, bottom)
 				if plan.exact {
 					r.pdf.ClipEnd()
 				}
@@ -1384,31 +1875,107 @@ func (r *documentRenderer) drawNestedTable(t *docTable, x, y, clipTop, clipBotto
 	}
 	return y
 }
+
+func (r *documentRenderer) drawTableRowSlice(t *docTable, plan tableRowPlan, y, offset, sliceHeight float64) {
+	r.trackColumnContent(y, y+sliceHeight)
+	for _, cell := range plan.cells {
+		r.fillCell(cell, y, sliceHeight)
+	}
+	for _, cell := range plan.cells {
+		r.drawTableCellBorders(t, plan, cell, y, sliceHeight, offset)
+		content, cy := cell.contentAndOffset(plan.height)
+		if plan.exact {
+			r.pdf.ClipRect(cell.x, y, cell.w, sliceHeight, false)
+		}
+		m := resolvedCellMargins(content)
+		r.drawCellContent(content, cell.x+twips(m.left), y-offset+cy, cell.contentWidth(content), y, y+sliceHeight)
+		if plan.exact {
+			r.pdf.ClipEnd()
+		}
+	}
+}
+
 func (r *documentRenderer) table(t docTable, x, y float64) float64 {
-	x += twips(t.Indent) - 5.4
+	x = r.tableX(&t, x, r.bodyWidth())
 	plans := r.planTableRows(&t, x)
+	headerCount, headerHeight := 0, 0.0
+	for i, row := range t.Rows {
+		if !row.RepeatHeader {
+			break
+		}
+		headerCount++
+		headerHeight += plans[i].height
+	}
+	// A vertical merge is safe to repeat only if all its rows belong to the
+	// repeated header. A merge extending into the body cannot be reproduced as
+	// a self-contained header without changing its content or borders.
+	headerCells := make(map[*tableCellPlacement]bool)
+	for i := 0; i < headerCount; i++ {
+		for j := range plans[i].cells {
+			headerCells[&plans[i].cells[j]] = true
+		}
+	}
+	for i := 0; i < headerCount; i++ {
+		for _, cell := range plans[i].cells {
+			if cell.merge != nil {
+				for _, ref := range cell.merge.refs {
+					if !headerCells[ref] {
+						headerCount = 0
+						break
+					}
+				}
+			}
+		}
+	}
+	headerDrawn := false
+	advancePage := func(repeat bool, minContentHeight float64) {
+		oldX := r.bodyX()
+		r.advanceFlow(y)
+		delta := r.bodyX() - oldX
+		if delta != 0 {
+			for i := range plans {
+				for j := range plans[i].cells {
+					plans[i].cells[j].x += delta
+				}
+			}
+		}
+		y = r.y
+		headerDrawn = false
+		if !repeat || headerCount == 0 || headerHeight+math.Max(14, minContentHeight) > r.bodyBottom()-r.top {
+			return
+		}
+		r.repeatingTableHeader = true
+		for i := 0; i < headerCount; i++ {
+			r.drawTableRowSlice(&t, plans[i], y, 0, plans[i].height)
+			y += plans[i].height
+		}
+		r.repeatingTableHeader = false
+		headerDrawn = true
+	}
 	for _, plan := range plans {
 		if r.ctx.Err() != nil {
 			return y
 		}
 		cells, height := plan.cells, plan.height
-		pageHeight := r.bodyBottom() - r.top
-		if height <= pageHeight && y+height > r.bodyBottom() && y > r.top {
-			r.newPage()
-			y = r.y
-		}
 		// Record line extents in row coordinates to find breaks between text lines.
 		var intervals []lineInterval
 		for _, cell := range cells {
 			content, cy := cell.contentAndOffset(height)
-			r.collectCellIntervals(content, math.Max(cell.w-10.8, 1), cy, &intervals)
+			r.collectCellIntervals(content, cell.contentWidth(content), cy, &intervals)
+		}
+		minContentHeight := 0.0
+		for _, span := range intervals {
+			minContentHeight = math.Max(minContentHeight, span.end-span.start)
+		}
+		pageHeight := r.bodyBottom() - r.top
+		if height <= pageHeight && y+height > r.bodyBottom() && y > r.top {
+			advancePage(plan.index >= headerCount, minContentHeight)
 		}
 		offset := 0.0
 		for offset < height {
 			available := r.bodyBottom() - y
 			if available <= 0 {
-				r.newPage()
-				y = r.y
+				advancePage(plan.index >= headerCount && !headerDrawn, minContentHeight)
 				available = r.bodyBottom() - y
 			}
 			if available <= 0 {
@@ -1430,33 +1997,21 @@ func (r *documentRenderer) table(t docTable, x, y float64) float64 {
 				}
 				if end <= offset {
 					if y > r.top {
-						r.newPage()
-						y = r.y
+						advancePage(plan.index >= headerCount && !headerDrawn, minContentHeight)
 						continue
 					}
 					end = math.Min(height, offset+available)
 				}
 			}
 			sliceHeight := end - offset
-			for _, cell := range cells {
-				r.fillCell(cell, y, sliceHeight)
-			}
-			for _, cell := range cells {
-				r.drawTableCellBorders(&t, plan, cell, y, sliceHeight, offset)
-				content, cy := cell.contentAndOffset(height)
-				if plan.exact {
-					r.pdf.ClipRect(cell.x, y, cell.w, sliceHeight, false)
-				}
-				r.drawCellContent(content, cell.x+5.4, y-offset+cy, math.Max(cell.w-10.8, 1), y, y+sliceHeight)
-				if plan.exact {
-					r.pdf.ClipEnd()
-				}
+			r.drawTableRowSlice(&t, plan, y, offset, sliceHeight)
+			if plan.index >= headerCount {
+				headerDrawn = false
 			}
 			y += sliceHeight
 			offset = end
 			if offset < height {
-				r.newPage()
-				y = r.y
+				advancePage(plan.index >= headerCount, minContentHeight)
 			}
 		}
 	}
@@ -1541,14 +2096,11 @@ func validateDocument(doc docDocument) error {
 		}
 	}
 	for _, section := range doc.Sections {
-		for _, p := range section.Header {
-			if err := validateParagraph(p); err != nil {
-				return err
-			}
-		}
-		for _, p := range section.Footer {
-			if err := validateParagraph(p); err != nil {
-				return err
+		for _, block := range [][]docParagraph{section.Header, section.Footer, section.FirstHeader, section.FirstFooter, section.EvenHeader, section.EvenFooter} {
+			for _, p := range block {
+				if err := validateParagraph(p); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1597,8 +2149,8 @@ func (r *documentRenderer) keepWithNext(blocks []docBlock, index int) {
 				return
 			}
 			total += twips(p.Before) + twips(p.After) + paragraphBorderHeight(*p)
-			for _, line := range r.lines(*p, r.pageWidth-r.left-r.right) {
-				if line.pageBreak {
+			for _, line := range r.lines(*p, r.bodyWidth()) {
+				if line.pageBreak || line.columnBreak {
 					return
 				}
 				total += line.height
@@ -1618,7 +2170,7 @@ func (r *documentRenderer) keepWithNext(blocks []docBlock, index int) {
 	}
 	usable := r.bodyBottom() - r.top
 	if foundNext && total <= usable && r.y+total > r.bodyBottom() && r.y > r.top {
-		r.newPage()
+		r.advanceFlow(r.y)
 	}
 }
 func prepareFootnotes(doc *docDocument) error {
@@ -1840,8 +2392,8 @@ func prepareEndnotes(doc *docDocument) error {
 	return noteErr
 }
 
-func renderPass(ctx context.Context, doc docDocument, reserve map[int]float64, plan map[int][]footnoteSlice) (*documentRenderer, error) {
-	r, err := newRenderer(ctx, doc)
+func renderPass(ctx context.Context, doc docDocument, reserve map[int]float64, plan map[int][]footnoteSlice, totalPages int) (*documentRenderer, error) {
+	r, err := newRendererWithTotal(ctx, doc, totalPages)
 	if err != nil {
 		return nil, err
 	}
@@ -1865,20 +2417,29 @@ func renderPass(ctx context.Context, doc docDocument, reserve map[int]float64, p
 			prevStyle = block.Paragraph.Style
 			prevContextual = block.Paragraph.Contextual
 			prevAfter = block.Paragraph.After
-			r.y = r.drawParagraph(*block.Paragraph, r.left, r.y, r.pageWidth-r.left-r.right, true)
+			r.y = r.drawParagraph(*block.Paragraph, r.bodyX(), r.y, r.bodyWidth(), true)
 		} else if block.Table != nil {
 			prevAfter = 0
 			prevContextual = false
-			r.y = r.table(*block.Table, r.left, r.y)
+			r.y = r.table(*block.Table, r.bodyX(), r.y)
 		}
 		if block.EndsSection && sectionIndex+1 < len(doc.Sections) {
+			r.finishColumns(r.y)
 			sectionIndex++
 			sec := doc.Sections[sectionIndex]
 			oldW, oldH := r.pageWidth, r.pageHeight
-			if sec.BreakType != "continuous" || sec.PageWidth > 0 && twips(sec.PageWidth) != oldW || sec.PageHeight > 0 && twips(sec.PageHeight) != oldH {
+			newPage := sec.BreakType != "continuous" || sec.PageWidth > 0 && twips(sec.PageWidth) != oldW || sec.PageHeight > 0 && twips(sec.PageHeight) != oldH
+			if newPage {
 				r.finishFootnotes()
 			}
+			physicalPage := r.pdf.PageNo()
+			if newPage {
+				physicalPage++
+			}
+			r.configurePageNumber(sec, physicalPage)
+			r.sectionStartPage = physicalPage
 			r.setSection(sec)
+			r.setColumns(sec)
 			if sec.BreakType != "continuous" || oldW != r.pageWidth || oldH != r.pageHeight {
 				r.newPage()
 			}
@@ -1888,14 +2449,15 @@ func renderPass(ctx context.Context, doc docDocument, reserve map[int]float64, p
 		}
 	}
 	if len(doc.EndnoteOrder) > 0 {
+		r.finishColumns(r.y)
 		r.newPage()
 		for _, id := range doc.EndnoteOrder {
 			for _, block := range doc.Endnotes[id] {
 				if block.Paragraph != nil {
-					r.y = r.drawParagraph(*block.Paragraph, r.left, r.y, r.pageWidth-r.left-r.right, true)
+					r.y = r.drawParagraph(*block.Paragraph, r.bodyX(), r.y, r.bodyWidth(), true)
 				}
 				if block.Table != nil {
-					r.y = r.table(*block.Table, r.left, r.y)
+					r.y = r.table(*block.Table, r.bodyX(), r.y)
 				}
 			}
 		}
@@ -1911,6 +2473,7 @@ func renderPass(ctx context.Context, doc docDocument, reserve map[int]float64, p
 		r.newPage()
 	}
 	r.finishFootnotes()
+	r.finishColumns(r.y)
 	return r, nil
 }
 
@@ -1928,8 +2491,9 @@ func renderDOCX(ctx context.Context, doc docDocument) ([]byte, error) {
 	plan := map[int][]footnoteSlice{}
 	var r *documentRenderer
 	var err error
+	totalPages := 1
 	for pass := 0; pass < 32; pass++ {
-		r, err = renderPass(ctx, doc, reserve, plan)
+		r, err = renderPass(ctx, doc, reserve, plan, totalPages)
 		if err != nil {
 			return nil, err
 		}
@@ -1942,6 +2506,10 @@ func renderDOCX(ctx context.Context, doc docDocument) ([]byte, error) {
 			return nil, err
 		}
 		changed := labelsChanged || !reflect.DeepEqual(plan, newPlan)
+		if r.totalPagesUsed && totalPages != r.pdf.PageNo() {
+			totalPages = r.pdf.PageNo()
+			changed = true
+		}
 		for page, height := range needed {
 			if height > reserve[page]+0.01 {
 				reserve[page] = height
@@ -1953,7 +2521,7 @@ func renderDOCX(ctx context.Context, doc docDocument) ([]byte, error) {
 			break
 		}
 		if pass == 31 {
-			return nil, fmt.Errorf("footnote pagination did not converge")
+			return nil, fmt.Errorf("pagination did not converge")
 		}
 	}
 	r.flushForeground()

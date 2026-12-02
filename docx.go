@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"strconv"
 	"strings"
@@ -104,10 +105,81 @@ func (n *xmlNode) descendant(name string) *xmlNode {
 	return nil
 }
 
+type vmlPicture struct {
+	node   *xmlNode
+	preset string
+}
+
+func (n *xmlNode) vmlPictures(preset string) []vmlPicture {
+	if n == nil {
+		return nil
+	}
+	if n.Name.Local == "AlternateContent" {
+		preset = n.child("Choice").descendant("prstGeom").attr("prst")
+	}
+	if n.Name.Local == "pict" {
+		return []vmlPicture{{node: n, preset: preset}}
+	}
+	var result []vmlPicture
+	for _, child := range n.Children {
+		result = append(result, child.vmlPictures(preset)...)
+	}
+	return result
+}
+
+func vmlStyle(style string) map[string]string {
+	values := make(map[string]string)
+	for _, part := range strings.Split(style, ";") {
+		pair := strings.SplitN(part, ":", 2)
+		if len(pair) == 2 {
+			values[strings.TrimSpace(pair[0])] = strings.TrimSpace(pair[1])
+		}
+	}
+	return values
+}
+
+func vmlPoints(s string) float64 {
+	s = strings.TrimSpace(s)
+	factor := 1.0
+	if strings.HasSuffix(s, "in") {
+		factor = 72
+		s = strings.TrimSuffix(s, "in")
+	} else {
+		s = strings.TrimSuffix(s, "pt")
+	}
+	v, _ := strconv.ParseFloat(s, 64)
+	return v * factor
+}
+
+func vmlCropFraction(s string) int {
+	s = strings.TrimSpace(s)
+	divisor := 1.0
+	if strings.HasSuffix(s, "f") {
+		divisor = 65536
+		s = strings.TrimSuffix(s, "f")
+	} else if strings.HasSuffix(s, "%") {
+		divisor = 100
+		s = strings.TrimSuffix(s, "%")
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	v = v / divisor * 100000
+	if v < -100000000 || v > 100000000 {
+		return 0
+	}
+	return int(math.Round(v))
+}
+
 type imageAnchor struct {
 	RelativeH, RelativeV, AlignH, AlignV, Wrap string
 	OffsetX, OffsetY                           float64
 	Behind                                     bool
+}
+type imageStroke struct {
+	Color string
+	Width float64
 }
 type docRun struct {
 	Bookmark                string
@@ -128,12 +200,23 @@ type docRun struct {
 	Color, Link             string
 	PageNumber              bool
 	TotalPages              bool
+	FieldFormat             string
 	PageBreak               bool
+	ColumnBreak             bool
 	ImageID, ImageType      string
 	ImageData               []byte
 	ImageWidth, ImageHeight float64
+	ImageCrop               [4]int
+	ImageFlip               [2]bool
+	ImageRotation           float64
+	ImageStroke             *imageStroke
 }
-type docShape struct{ Left, Top, Width, Height float64 }
+type docShape struct {
+	Left, Top, Width, Height float64
+	Kind, Fill, Stroke       string
+	StrokeWidth              float64
+	NoStroke, NoFill         bool
+}
 type docBorder struct {
 	Style       string
 	Enabled     bool
@@ -142,10 +225,13 @@ type docBorder struct {
 }
 type docParagraph struct {
 	LineRule                                    string
+	Fill                                        string
 	KeepLines, KeepNext                         bool
 	BottomBorder                                docBorder
+	TopBorder, LeftBorder, RightBorder          docBorder
 	Shapes                                      []docShape
 	Tabs                                        []int
+	TabAlign                                    map[int]string
 	NumberID                                    string
 	NumberLevel                                 int
 	NumberLabel                                 string
@@ -166,12 +252,14 @@ type docCell struct {
 	VerticalAlign string
 	Span          int
 	Width         int
+	Margins       *cellMargins
 	Paragraphs    []docParagraph
 }
 type docRow struct {
 	Height        int
 	HeightRule    string
 	Before, After int
+	RepeatHeader  bool
 	Cells         []docCell
 }
 type docTable struct {
@@ -180,6 +268,8 @@ type docTable struct {
 	Borders       bool
 	Grid          []int
 	Indent        int
+	Align         string
+	Margins       *cellMargins
 	Rows          []docRow
 }
 type docBlock struct {
@@ -188,12 +278,21 @@ type docBlock struct {
 	EndsSection bool
 }
 type docSection struct {
-	Header, Footer                                                          []docParagraph
-	HeaderDistance, FooterDistance                                          int
-	PageWidth, PageHeight, MarginLeft, MarginRight, MarginTop, MarginBottom int
-	BreakType                                                               string
-	FootnoteFormat, FootnoteRestart                                         string
-	FootnoteStart                                                           int
+	Header, Footer                                                           []docParagraph
+	FirstHeader, FirstFooter, EvenHeader, EvenFooter                         []docParagraph
+	HeaderBlocks, FooterBlocks                                               []docBlock
+	FirstHeaderBlocks, FirstFooterBlocks, EvenHeaderBlocks, EvenFooterBlocks []docBlock
+	TitlePage                                                                bool
+	HeaderDistance, FooterDistance                                           int
+	PageWidth, PageHeight, MarginLeft, MarginRight, MarginTop, MarginBottom  int
+	BreakType                                                                string
+	FootnoteFormat, FootnoteRestart                                          string
+	FootnoteStart                                                            int
+	PageStart                                                                int
+	HasPageStart                                                             bool
+	PageFormat                                                               string
+	ColumnCount, ColumnGap                                                   int
+	ColumnSeparator                                                          bool
 }
 type footnoteNumberSpec struct {
 	format, restart string
@@ -201,6 +300,8 @@ type footnoteNumberSpec struct {
 }
 type docDocument struct {
 	Sections                       []docSection
+	ModernTableAlignment           bool
+	EvenAndOddHeaders              bool
 	Footnotes                      map[string][]docBlock
 	FootnoteFormat                 string
 	FootnoteStart                  int
@@ -218,6 +319,30 @@ type docDocument struct {
 	PageWidth, PageHeight, MarginLeft, MarginRight, MarginTop, MarginBottom int
 }
 
+func fieldNumberFormat(instruction string) string {
+	parts := strings.Fields(instruction)
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] != `\*` {
+			continue
+		}
+		switch strings.ToLower(parts[i+1]) {
+		case "arabic":
+			return "decimal"
+		case "roman":
+			if parts[i+1] == strings.ToUpper(parts[i+1]) {
+				return "upperRoman"
+			}
+			return "lowerRoman"
+		case "alphabetic":
+			if parts[i+1] == strings.ToUpper(parts[i+1]) {
+				return "upperLetter"
+			}
+			return "lowerLetter"
+		}
+	}
+	return ""
+}
+
 func on(n *xmlNode) bool {
 	if n == nil {
 		return false
@@ -232,6 +357,56 @@ type paragraphStyle struct {
 	run        *xmlNode
 	basedOn    string
 	paragraph  *xmlNode
+	table      *xmlNode
+}
+
+type cellMargins struct{ left, right, top, bottom int }
+
+func applyCellMargins(m *cellMargins, node *xmlNode) {
+	if node == nil {
+		return
+	}
+	for _, side := range node.Children {
+		if side.attr("type") != "" && side.attr("type") != "dxa" {
+			continue
+		}
+		if side.attr("w") == "" {
+			continue
+		}
+		switch side.Name.Local {
+		case "left", "start":
+			m.left = side.number("w")
+		case "right", "end":
+			m.right = side.number("w")
+		case "top":
+			m.top = side.number("w")
+		case "bottom":
+			m.bottom = side.number("w")
+		}
+	}
+}
+
+func applyTableStyleMargins(m *cellMargins, name string, styles map[string]paragraphStyle, seen map[string]bool) {
+	if name == "" || seen[name] {
+		return
+	}
+	seen[name] = true
+	style := styles[name]
+	applyTableStyleMargins(m, style.basedOn, styles, seen)
+	applyCellMargins(m, style.table.child("tblCellMar"))
+}
+
+func tableStyleAlignment(name string, styles map[string]paragraphStyle, seen map[string]bool) string {
+	if name == "" || seen[name] {
+		return ""
+	}
+	seen[name] = true
+	style := styles[name]
+	align := tableStyleAlignment(style.basedOn, styles, seen)
+	if value := style.table.child("jc").attr("val"); value != "" {
+		align = value
+	}
+	return align
 }
 
 func applyRunProperties(run *docRun, pr *xmlNode) {
@@ -297,11 +472,19 @@ func applyParagraphProperties(p *docParagraph, pr *xmlNode) {
 	if jc := pr.child("jc"); jc != nil {
 		p.Align = jc.attr("val")
 	}
-	if border := pr.child("pBdr").child("bottom"); border != nil {
-		v := border.attr("val")
-		p.BottomBorder = docBorder{Style: v, Enabled: v != "" && v != "nil" && v != "none", Size: border.number("sz"), Space: border.number("space"), Color: border.attr("color")}
+	if shading := pr.child("shd"); shading != nil {
+		p.Fill = shading.attr("fill")
+	}
+	for name, target := range map[string]*docBorder{"top": &p.TopBorder, "left": &p.LeftBorder, "bottom": &p.BottomBorder, "right": &p.RightBorder} {
+		if border := pr.child("pBdr").child(name); border != nil {
+			v := border.attr("val")
+			*target = docBorder{Style: v, Enabled: v != "" && v != "nil" && v != "none", Size: border.number("sz"), Space: border.number("space"), Color: border.attr("color")}
+		}
 	}
 	if tabs := pr.child("tabs"); tabs != nil {
+		if p.TabAlign == nil {
+			p.TabAlign = make(map[int]string)
+		}
 		for _, tab := range tabs.children("tab") {
 			if tab.attr("pos") == "" {
 				continue
@@ -314,8 +497,10 @@ func applyParagraphProperties(p *docParagraph, pr *xmlNode) {
 				}
 			}
 			p.Tabs = filtered
+			delete(p.TabAlign, position)
 			if tab.attr("val") != "clear" {
 				p.Tabs = append(p.Tabs, position)
+				p.TabAlign[position] = tab.attr("val")
 			}
 		}
 	}
@@ -417,10 +602,13 @@ func parseParagraphWithTableStyle(n *xmlNode, defaultAfter int, styles map[strin
 	type fieldState struct {
 		instruction string
 		result      bool
+		hasText     bool
+		simple      bool
+		marker      *docRun
 	}
 	var fields []fieldState
-	var walk func(*xmlNode, string, string)
-	walk = func(node *xmlNode, link string, field string) {
+	var walk func(*xmlNode, string, string, string)
+	walk = func(node *xmlNode, link string, field string, fieldFormat string) {
 		switch node.Name.Local {
 		case "hyperlink":
 			link = node.attr("id")
@@ -437,27 +625,147 @@ func parseParagraphWithTableStyle(n *xmlNode, defaultAfter int, styles map[strin
 			if len(parts) > 0 {
 				field = parts[0]
 			}
+			fieldFormat = fieldNumberFormat(node.attr("instr"))
+			fields = append(fields, fieldState{instruction: node.attr("instr"), result: true, simple: true})
+			defer func() {
+				current := fields[len(fields)-1]
+				fields = fields[:len(fields)-1]
+				if !current.hasText && (field == "PAGE" || field == "NUMPAGES") {
+					marker := docRun{Link: link, PageNumber: field == "PAGE", TotalPages: field == "NUMPAGES", FieldFormat: fieldFormat}
+					if current.marker != nil {
+						marker = *current.marker
+					} else {
+						applyRunProperties(&marker, styles[""].run)
+						applyRunStyle(&marker, p.Style, styles, map[string]bool{})
+					}
+					marker.Text = "0"
+					p.Runs = append(p.Runs, marker)
+				}
+			}()
 		case "r":
 			rp := node.child("rPr")
-			dr := docRun{Link: link, PageNumber: field == "PAGE", TotalPages: field == "NUMPAGES"}
+			dr := docRun{Link: link, PageNumber: field == "PAGE", TotalPages: field == "NUMPAGES", FieldFormat: fieldFormat}
 			applyRunProperties(&dr, styles[""].run)
 			applyRunStyle(&dr, p.Style, styles, map[string]bool{})
 			applyRunStyle(&dr, rp.child("rStyle").attr("val"), styles, map[string]bool{})
 			applyRunProperties(&dr, rp)
+			if len(fields) > 0 && fields[len(fields)-1].simple && fields[len(fields)-1].marker == nil {
+				marker := dr
+				fields[len(fields)-1].marker = &marker
+			}
 			flush := func() {
 				if dr.Text != "" {
 					p.Runs = append(p.Runs, dr)
 					dr.Text = ""
 				}
 			}
+			appendDrawing := func(drawing *xmlNode) bool {
+				if drawing == nil {
+					return false
+				}
+				blip, extent := drawing.descendant("blip"), drawing.descendant("extent")
+				if blip == nil || extent == nil || blip.attr("embed") == "" {
+					return false
+				}
+				flush()
+				image := docRun{ImageID: blip.attr("embed"), ImageWidth: float64(extent.number("cx")) / 12700, ImageHeight: float64(extent.number("cy")) / 12700, Link: link}
+				if crop := drawing.descendant("srcRect"); crop != nil {
+					image.ImageCrop = [4]int{crop.number("l"), crop.number("t"), crop.number("r"), crop.number("b")}
+				}
+				if transform := drawing.descendant("spPr").child("xfrm"); transform != nil {
+					isTrue := func(s string) bool { s = strings.ToLower(s); return s == "1" || s == "true" || s == "on" }
+					image.ImageFlip = [2]bool{isTrue(transform.attr("flipH")), isTrue(transform.attr("flipV"))}
+					if rotation, err := strconv.ParseFloat(transform.attr("rot"), 64); err == nil && !math.IsNaN(rotation) && !math.IsInf(rotation, 0) {
+						image.ImageRotation = math.Mod(rotation/60000, 360)
+					}
+				}
+				if click := drawing.descendant("hlinkClick"); click != nil && click.attr("id") != "" {
+					image.Link = click.attr("id")
+				}
+				if anchor := drawing.child("anchor"); anchor != nil {
+					image.Anchor = parseImageAnchor(anchor)
+				}
+				p.Runs = append(p.Runs, image)
+				return true
+			}
+			appendVMLImage := func(pict *xmlNode) {
+				if pict == nil {
+					return
+				}
+				shape, data := pict.descendant("shape"), pict.descendant("imagedata")
+				if shape == nil || data == nil || data.attr("id") == "" {
+					return
+				}
+				style := vmlStyle(shape.attr("style"))
+				flush()
+				image := docRun{ImageID: data.attr("id"), ImageWidth: vmlPoints(style["width"]), ImageHeight: vmlPoints(style["height"]), Link: link}
+				if rotation, err := strconv.ParseFloat(style["rotation"], 64); err == nil && !math.IsNaN(rotation) && !math.IsInf(rotation, 0) {
+					image.ImageRotation = math.Mod(rotation, 360)
+				}
+				for _, axis := range strings.Fields(style["flip"]) {
+					if axis == "x" {
+						image.ImageFlip[0] = true
+					}
+					if axis == "y" {
+						image.ImageFlip[1] = true
+					}
+				}
+				stroke := strings.ToLower(shape.attr("stroked"))
+				if stroke != "f" && stroke != "false" && stroke != "0" {
+					width := vmlPoints(shape.attr("strokeweight"))
+					if width <= 0 {
+						width = 0.75
+					}
+					image.ImageStroke = &imageStroke{Color: shape.attr("strokecolor"), Width: width}
+				}
+				image.ImageCrop = [4]int{vmlCropFraction(data.attr("cropleft")), vmlCropFraction(data.attr("croptop")), vmlCropFraction(data.attr("cropright")), vmlCropFraction(data.attr("cropbottom"))}
+				if style["position"] == "absolute" {
+					a := &imageAnchor{RelativeH: "column", RelativeV: "paragraph", Wrap: "none", OffsetX: vmlPoints(style["margin-left"]), OffsetY: vmlPoints(style["margin-top"])}
+					switch style["mso-position-horizontal-relative"] {
+					case "page", "margin":
+						a.RelativeH = style["mso-position-horizontal-relative"]
+					case "left-margin":
+						a.RelativeH = "leftMargin"
+					case "right-margin":
+						a.RelativeH = "rightMargin"
+					}
+					switch style["mso-position-vertical-relative"] {
+					case "page", "margin":
+						a.RelativeV = style["mso-position-vertical-relative"]
+					case "top-margin":
+						a.RelativeV = "topMargin"
+					case "bottom-margin":
+						a.RelativeV = "bottomMargin"
+					}
+					switch style["mso-position-horizontal"] {
+					case "left", "center", "right", "inside", "outside":
+						a.AlignH = style["mso-position-horizontal"]
+					}
+					switch style["mso-position-vertical"] {
+					case "top", "center", "bottom", "inside", "outside":
+						a.AlignV = style["mso-position-vertical"]
+					}
+					if z, err := strconv.Atoi(style["z-index"]); err == nil && z < 0 {
+						a.Behind = true
+					}
+					image.Anchor = a
+				}
+				p.Runs = append(p.Runs, image)
+			}
 			for _, v := range node.Children {
 				switch v.Name.Local {
 				case "t":
 					if len(fields) > 0 && fields[len(fields)-1].result {
-						instruction := strings.Fields(strings.ToUpper(fields[len(fields)-1].instruction))
+						current := &fields[len(fields)-1]
+						instruction := strings.Fields(strings.ToUpper(current.instruction))
+						if len(instruction) > 0 && (instruction[0] == "PAGE" || instruction[0] == "NUMPAGES") && current.hasText {
+							continue
+						}
+						current.hasText = current.hasText || v.Text != ""
 						if len(instruction) > 0 {
 							dr.PageNumber = instruction[0] == "PAGE"
 							dr.TotalPages = instruction[0] == "NUMPAGES"
+							dr.FieldFormat = fieldNumberFormat(current.instruction)
 						}
 					}
 					dr.Text += v.Text
@@ -472,10 +780,21 @@ func parseParagraphWithTableStyle(n *xmlNode, defaultAfter int, styles map[strin
 						}
 					case "end":
 						if len(fields) > 0 {
+							current := fields[len(fields)-1]
+							instruction := strings.Fields(strings.ToUpper(current.instruction))
+							if current.result && !current.hasText && len(instruction) > 0 && (instruction[0] == "PAGE" || instruction[0] == "NUMPAGES") {
+								marker := dr
+								marker.Text = "0"
+								marker.PageNumber = instruction[0] == "PAGE"
+								marker.TotalPages = instruction[0] == "NUMPAGES"
+								marker.FieldFormat = fieldNumberFormat(current.instruction)
+								p.Runs = append(p.Runs, marker)
+							}
 							fields = fields[:len(fields)-1]
 						}
 						dr.PageNumber = field == "PAGE"
 						dr.TotalPages = field == "NUMPAGES"
+						dr.FieldFormat = fieldFormat
 					}
 				case "instrText":
 					if len(fields) > 0 {
@@ -507,49 +826,68 @@ func parseParagraphWithTableStyle(n *xmlNode, defaultAfter int, styles map[strin
 					if v.attr("type") == "page" {
 						flush()
 						p.Runs = append(p.Runs, docRun{PageBreak: true})
+					} else if v.attr("type") == "column" {
+						flush()
+						p.Runs = append(p.Runs, docRun{ColumnBreak: true})
 					} else {
 						dr.Text += "\n"
 					}
 				case "drawing":
-					flush()
-					blip := v.descendant("blip")
-					extent := v.descendant("extent")
-					if blip != nil && extent != nil {
-						image := docRun{ImageID: blip.attr("embed"), ImageWidth: float64(extent.number("cx")) / 12700, ImageHeight: float64(extent.number("cy")) / 12700, Link: link}
-						if click := v.descendant("hlinkClick"); click != nil && click.attr("id") != "" {
-							image.Link = click.attr("id")
+					appendDrawing(v)
+				case "pict":
+					appendVMLImage(v)
+				case "AlternateContent":
+					drawing := v.child("Choice").descendant("drawing")
+					if !strings.Contains(drawing.descendant("graphicData").attr("uri"), "wordprocessingShape") {
+						if !appendDrawing(drawing) {
+							appendVMLImage(v.child("Fallback").descendant("pict"))
 						}
-						if anchor := v.child("anchor"); anchor != nil {
-							image.Anchor = parseImageAnchor(anchor)
-						}
-						p.Runs = append(p.Runs, image)
+					} else {
+						appendVMLImage(v.child("Fallback").descendant("pict"))
 					}
 				}
 			}
 			flush()
-			if pict := node.child("pict"); pict != nil {
-				if shape := pict.descendant("shape"); shape != nil && strings.Contains(shape.attr("type"), "_t32") {
-					vals := map[string]float64{}
-					for _, part := range strings.Split(shape.attr("style"), ";") {
-						pair := strings.SplitN(part, ":", 2)
-						if len(pair) != 2 {
-							continue
-						}
-						v, _ := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(pair[1]), "pt"), 64)
-						vals[strings.TrimSpace(pair[0])] = v
+			for _, picture := range node.vmlPictures("") {
+				pict := picture.node
+				shape := pict.descendant("shape")
+				kind := ""
+				if shape == nil {
+					shape = pict.descendant("rect")
+					kind = "rect"
+				} else {
+					switch shape.attr("type") {
+					case "#_x0000_t32":
+						kind = "line"
+					case "#_x0000_t5":
+						kind = "triangle"
+					case "#_x0000_t110":
+						kind = "diamond"
+					case "#_x0000_t13":
+						kind = "arrow"
+					case "#_x0000_t96":
+						kind = "smiley"
 					}
-					p.Shapes = append(p.Shapes, docShape{Left: vals["margin-left"], Top: vals["margin-top"], Width: vals["width"], Height: vals["height"]})
+					if kind == "" && picture.preset == "round2SameRect" {
+						kind = "roundTop"
+					}
+				}
+				if shape != nil && kind != "" {
+					vals := vmlStyle(shape.attr("style"))
+					strokeWidth, _ := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(shape.attr("strokeweight")), "pt"), 64)
+					isFalse := func(value string) bool { return value == "f" || value == "false" || value == "0" }
+					p.Shapes = append(p.Shapes, docShape{Left: vmlPoints(vals["margin-left"]), Top: vmlPoints(vals["margin-top"]), Width: vmlPoints(vals["width"]), Height: vmlPoints(vals["height"]), Kind: kind, Fill: shape.attr("fillcolor"), Stroke: shape.attr("strokecolor"), StrokeWidth: strokeWidth, NoStroke: isFalse(shape.attr("stroked")), NoFill: isFalse(shape.attr("filled"))})
 				}
 			}
 			return
 		}
 		for _, child := range node.Children {
-			walk(child, link, field)
+			walk(child, link, field, fieldFormat)
 		}
 	}
 	for _, child := range n.Children {
 		if child.Name.Local != "pPr" {
-			walk(child, "", "")
+			walk(child, "", "", "")
 		}
 	}
 	return p
@@ -635,7 +973,18 @@ func parseTable(n *xmlNode, defaultAfter int, styles map[string]paragraphStyle) 
 	if style := styles[pr.child("tblStyle").attr("val")]; style.after != nil {
 		defaultAfter = *style.after
 	}
-	t := docTable{Indent: pr.child("tblInd").number("w"), Borders: pr.child("tblStyle").attr("val") == "TableGrid", BorderDefault: pr.child("tblStyle").attr("val") == "TableGrid"}
+	margins := cellMargins{left: 108, right: 108}
+	applyTableStyleMargins(&margins, styles["\x00default_table"].basedOn, styles, map[string]bool{})
+	applyTableStyleMargins(&margins, pr.child("tblStyle").attr("val"), styles, map[string]bool{})
+	applyCellMargins(&margins, pr.child("tblCellMar"))
+	align := tableStyleAlignment(styles["\x00default_table"].basedOn, styles, map[string]bool{})
+	if v := tableStyleAlignment(pr.child("tblStyle").attr("val"), styles, map[string]bool{}); v != "" {
+		align = v
+	}
+	if v := pr.child("jc").attr("val"); v != "" {
+		align = v
+	}
+	t := docTable{Indent: pr.child("tblInd").number("w"), Align: align, Margins: &margins, Borders: pr.child("tblStyle").attr("val") == "TableGrid", BorderDefault: pr.child("tblStyle").attr("val") == "TableGrid"}
 	if borders := pr.child("tblBorders"); borders != nil {
 		t.BorderEdges = parseBorderEdges(borders)
 		t.Borders = pr.child("tblStyle").attr("val") == "TableGrid"
@@ -662,10 +1011,12 @@ func parseTable(n *xmlNode, defaultAfter int, styles map[string]paragraphStyle) 
 	}
 	for _, r := range n.children("tr") {
 		pr := r.child("trPr")
-		row := docRow{Before: pr.child("gridBefore").number("val"), After: pr.child("gridAfter").number("val"), Height: pr.child("trHeight").number("val"), HeightRule: pr.child("trHeight").attr("hRule")}
+		row := docRow{Before: pr.child("gridBefore").number("val"), After: pr.child("gridAfter").number("val"), Height: pr.child("trHeight").number("val"), HeightRule: pr.child("trHeight").attr("hRule"), RepeatHeader: on(pr.child("tblHeader"))}
 		for _, c := range r.children("tc") {
 			cp := c.child("tcPr")
-			cell := docCell{Span: cp.child("gridSpan").number("val"), Width: cp.child("tcW").number("w"), VerticalAlign: cp.child("vAlign").attr("val")}
+			cellMargin := margins
+			applyCellMargins(&cellMargin, cp.child("tcMar"))
+			cell := docCell{Span: cp.child("gridSpan").number("val"), Width: cp.child("tcW").number("w"), VerticalAlign: cp.child("vAlign").attr("val"), Margins: &cellMargin}
 			if borders := cp.child("tcBorders"); borders != nil {
 				cell.BorderEdges = parseBorderEdges(borders)
 			}
@@ -789,6 +1140,12 @@ func parseDOCX(data []byte) (docDocument, error) {
 	if root == nil {
 		return doc, errors.New("word/document.xml missing")
 	}
+	for _, setting := range roots["word/settings.xml"].child("compat").children("compatSetting") {
+		if setting.attr("name") == "compatibilityMode" && setting.number("val") >= 15 {
+			doc.ModernTableAlignment = true
+		}
+	}
+	doc.EvenAndOddHeaders = on(roots["word/settings.xml"].child("evenAndOddHeaders"))
 	defaultAfter := 0
 	styles := map[string]paragraphStyle{}
 	if rootStyles := roots["word/styles.xml"]; rootStyles != nil {
@@ -796,7 +1153,7 @@ func parseDOCX(data []byte) (docDocument, error) {
 		styles[""] = paragraphStyle{run: rootStyles.child("docDefaults").child("rPrDefault").child("rPr"), paragraph: rootStyles.child("docDefaults").child("pPrDefault").child("pPr")}
 		for _, st := range rootStyles.children("style") {
 			pr := st.child("pPr")
-			style := paragraphStyle{contextual: on(pr.child("contextualSpacing")), run: st.child("rPr"), basedOn: st.child("basedOn").attr("val"), paragraph: pr}
+			style := paragraphStyle{contextual: on(pr.child("contextualSpacing")), run: st.child("rPr"), basedOn: st.child("basedOn").attr("val"), paragraph: pr, table: st.child("tblPr")}
 			if spacing := pr.child("spacing"); spacing != nil {
 				for _, a := range spacing.Attr {
 					if a.Name.Local == "after" {
@@ -806,6 +1163,9 @@ func parseDOCX(data []byte) (docDocument, error) {
 				}
 			}
 			styles[st.attr("styleId")] = style
+			if st.attr("type") == "table" && (st.attr("default") == "1" || st.attr("default") == "true" || st.attr("default") == "on") {
+				styles["\x00default_table"] = paragraphStyle{basedOn: st.attr("styleId")}
+			}
 		}
 	}
 	body := root.child("body")
@@ -955,6 +1315,30 @@ func resolveParagraph(p *docParagraph, rels map[string]string, media map[string]
 
 func readSection(node *xmlNode, previous docSection, rels map[string]string, roots map[string]*xmlNode, media map[string][]byte, defaultAfter int, styles map[string]paragraphStyle) docSection {
 	sec := previous
+	sec.TitlePage = on(node.child("titlePg"))
+	sec.ColumnCount, sec.ColumnGap, sec.ColumnSeparator = 1, 720, false
+	if cols := node.child("cols"); cols != nil {
+		if n := cols.number("num"); n > 0 && n <= 45 {
+			sec.ColumnCount = n
+		}
+		if cols.attr("space") != "" {
+			sec.ColumnGap = cols.number("space")
+		}
+		v := strings.ToLower(cols.attr("sep"))
+		sec.ColumnSeparator = v == "1" || v == "true" || v == "on"
+	}
+	sec.HasPageStart = false
+	sec.PageFormat = "decimal"
+	if page := node.child("pgNumType"); page != nil {
+		if start := page.attr("start"); start != "" {
+			if value, err := strconv.Atoi(start); err == nil && value >= 0 {
+				sec.PageStart, sec.HasPageStart = value, true
+			}
+		}
+		if format := page.attr("fmt"); format != "" {
+			sec.PageFormat = format
+		}
+	}
 	sec.FootnoteFormat, sec.FootnoteRestart, sec.FootnoteStart = "", "", 0
 	if props := node.child("footnotePr"); props != nil {
 		sec.FootnoteFormat = props.child("numFmt").attr("val")
@@ -999,7 +1383,8 @@ func readSection(node *xmlNode, previous docSection, rels map[string]string, roo
 		if ref.Name.Local != "headerReference" && ref.Name.Local != "footerReference" {
 			continue
 		}
-		if ref.attr("type") != "default" {
+		kind := ref.attr("type")
+		if kind != "default" && kind != "first" && kind != "even" {
 			continue
 		}
 		name := path.Join("word", rels[ref.attr("id")])
@@ -1023,10 +1408,50 @@ func readSection(node *xmlNode, previous docSection, rels map[string]string, roo
 		for i := range ps {
 			resolveParagraph(&ps[i], partRels, media)
 		}
+		var blocks []docBlock
+		for _, child := range contentChildren(root) {
+			switch child.Name.Local {
+			case "p":
+				p := parseParagraph(child, defaultAfter, styles)
+				resolveParagraph(&p, partRels, media)
+				blocks = append(blocks, docBlock{Paragraph: &p})
+			case "tbl":
+				t := parseTable(child, defaultAfter, styles)
+				walkTableParagraphs(&t, func(p *docParagraph) { resolveParagraph(p, partRels, media) })
+				blocks = append(blocks, docBlock{Table: &t})
+			}
+		}
+		hasTable := false
+		for _, block := range blocks {
+			hasTable = hasTable || block.Table != nil
+		}
+		if !hasTable {
+			blocks = nil
+		}
 		if ref.Name.Local == "headerReference" {
-			sec.Header = ps
+			switch kind {
+			case "default":
+				sec.Header = ps
+				sec.HeaderBlocks = blocks
+			case "first":
+				sec.FirstHeader = ps
+				sec.FirstHeaderBlocks = blocks
+			case "even":
+				sec.EvenHeader = ps
+				sec.EvenHeaderBlocks = blocks
+			}
 		} else {
-			sec.Footer = ps
+			switch kind {
+			case "default":
+				sec.Footer = ps
+				sec.FooterBlocks = blocks
+			case "first":
+				sec.FirstFooter = ps
+				sec.FirstFooterBlocks = blocks
+			case "even":
+				sec.EvenFooter = ps
+				sec.EvenFooterBlocks = blocks
+			}
 		}
 	}
 	return sec
