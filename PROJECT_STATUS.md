@@ -416,3 +416,59 @@ Dự án `/home/lamnh/projects/office2pdf` là Git repository; thư mục làm v
 - **Bước tiếp theo:** sửa `tableRowBorderAllowance` trong `render.go` để tính viền chung từ cả hai phía của cạnh giữa hai hàng, xét vùng cột chồng nhau và ô `gridSpan`; dùng quy tắc `resolveCellBorder` nhất quán với đường viền được vẽ. Xem xét viền `nil`/`none`, các ô có viền khác nhau và `vMerge` để tránh tính cạnh không được vẽ. Kiểm thử lại trường hợp trên, các cạnh ngoài khác độ dày, hàng `exact`/`atLeast`, chia hàng qua trang và bảng lồng. So sánh trực quan các biến thể tài liệu với bản tham chiếu; không suy diễn kết quả LibreOffice là chứng minh tương đương Word.
 - Sau khi sửa: chạy `go test -race -count=1 ./...`, `go vet ./...`, build container và các kiểm thử HTTP được ghi ở trên; kiểm tra lại mask hai trang của tài liệu mẫu. Kiểm tra lại trường lồng nhau, ảnh neo/bao chữ, section phức tạp và các giới hạn DOCX khác theo các mục trước; bổ sung corpus/đối chiếu Microsoft Word để đánh giá yêu cầu giữ layout và format.
 - `/mnt/d/new-agreement.pdf` là bản được chép trước các thay đổi gần nhất; không coi là kết quả của mã hiện tại. Nếu cần cập nhật bản đó, tạo PDF mới từ mã đã kiểm thử và xác nhận nội dung trước khi sao chép. Các ảnh tham chiếu fixture trong `tests/fixtures/` nằm trong worktree; các file và container tạm ở `/tmp` hoặc Podman có thể không còn ở phiên sau.
+
+## Tiếp tục — 03/12/2026
+
+- Sửa phép tính chiều cao hàng để xét viền chung từ cả hai hàng theo vùng cột giao nhau và quy tắc giải quyết viền dùng khi vẽ; không tính cạnh bên trong ô gộp dọc liên tục. Kiểm thử `TestTableRowBorderAllowanceAccountsForOpposingCellBorders` đã tái hiện lỗi trước khi sửa và đạt sau sửa.
+- `go test -race -count=1 ./...`, `go vet ./...`, build Go, kiểm thử HTTP agreement, agreement visual, feature và ba biến thể crop đều đạt. PDF mẫu trong `examples/` được tạo lại từ engine hiện tại. Đối chiếu mẫu với fixture LibreOffice đạt ngưỡng; chưa chứng minh tương đương Microsoft Word hoặc mọi tài liệu DOCX. Vẫn cần kiểm tra thêm ô gộp dọc và bảng phức tạp, cùng các giới hạn khác được ghi ở trên.
+
+## Biên ô gộp dọc — 03/12/2026
+
+- Đồng bộ phép tính chiều cao với xác định ô gộp khi vẽ: chuỗi `continue` chỉ được bỏ viền trong nếu có `restart` cùng cột và span xuyên suốt. Trước khi sửa, hai `continue` không có `restart` đã làm mất phần chừa chiều cao cho viền vẫn được vẽ. Có kiểm thử hồi quy cho chuỗi không hợp lệ và chuỗi gộp hợp lệ ba hàng.
+- `go test -count=1 ./...`, `go vet ./...`, kiểm thử HTTP agreement, agreement visual và feature đạt; PDF mẫu được tạo lại từ mã hiện tại. Các trường hợp ô gộp phức tạp và độ tương đồng với Word vẫn cần kiểm tra thêm.
+
+## Viền đáy kế thừa của ô gộp — 03/12/2026
+
+- Phép tính chiều cao hàng cuối nay tính viền đáy kế thừa từ ô bắt đầu gộp, giống đường viền renderer vẽ; khai báo riêng của ô tiếp nối vẫn được ưu tiên. Kiểm thử hồi quy thất bại trước sửa và đạt sau sửa, bao gồm cả ghi đè `nil`.
+- `go vet`, build Go, kiểm thử HTTP agreement, agreement visual và feature đạt; PDF mẫu đã tạo lại. Việc tính viền và phân trang vẫn là xấp xỉ và chưa được đối chiếu đầy đủ với Word.
+
+## Kiểm tra bổ sung — 03/12/2026
+
+- Bổ sung kiểm thử HTTP giới hạn toàn bộ request khi trường multipart bổ sung vượt giới hạn; API trả 413 như mong đợi. `go test -count=1 ./...` và `go vet ./...` đạt.
+- Chuyển lại `docx_feature_test.docx` bằng engine hiện tại và LibreOffice trong container tham chiếu: cả hai có 15 trang. Quan sát trang 8 cho thấy engine vẽ các hình nhưng chưa tái hiện bóng đổ như bản LibreOffice; kiểm tra này chưa đánh giá các trang còn lại hoặc chứng minh tương đương Word. Không xem đây là kiểm thử định lượng hay đối chiếu font đã xác nhận.
+
+## Bóng đổ hình VML — 03/12/2026
+
+- Đọc bóng đổ VML cho các hình cơ bản đang hỗ trợ, gồm độ lệch (pt, in, mm, cm), opacity và màu RGB, sau đó vẽ trước hình với độ trong suốt PDF. Hình không tô màu dùng viền bóng. Bổ sung kiểm thử thứ tự vẽ, opacity, độ lệch và tắt bóng.
+- Trang 8 của fixture giờ hiển thị bóng của bốn hình có bóng; so sánh trực quan cho thấy bóng vẫn có cạnh cứng so với bóng nhòe của LibreOffice. Chưa hỗ trợ blur, nhiều kiểu bóng, màu theo tên ngoài đen hoặc đầy đủ DrawingML; chưa đối chiếu với Word. Kiểm thử HTTP agreement, agreement visual và feature đạt trước khi điều chỉnh trường hợp hình không tô màu; cần tiếp tục đối chiếu và kiểm thử với nhiều tài liệu.
+
+## Màu bóng và đoạn chỉ có hình — 03/12/2026
+
+- Sửa bóng VML có tên màu thông dụng (ví dụ `red`) trước đây luôn thành đen; dùng bảng tên màu hiện có trong `golang.org/x/image` và giữ hỗ trợ RGB. Kiểm thử tái hiện lỗi trước sửa và đạt sau sửa.
+- Thêm kiểm thử đoạn chỉ có hình; hình đã được render. Nhận định ban đầu rằng hình bị mất là sai vì helper đọc luồng PDF chỉ chọn trang có toán tử vẽ chữ.
+- `go vet`, build Go và các kiểm thử HTTP agreement, agreement visual và feature đạt. PDF mẫu đã tạo lại. Bóng nhòe, màu theme và nhiều hiệu ứng khác vẫn chưa được hỗ trợ đầy đủ.
+
+## Màu nền và viền hình VML — 03/12/2026
+
+- Sửa nền và viền hình VML có tên màu thông dụng: trước đây `red` bị vẽ trắng và `blue` bị vẽ đen. Dùng chung bộ phân giải màu với bóng; test PDF kiểm tra màu nền đỏ và viền xanh đã thất bại trước sửa và đạt sau sửa. Viền ảnh VML vẫn cần kiểm tra riêng với tên màu.
+- `go test -count=1 ./...`, `go vet ./...`, kiểm thử HTTP agreement, agreement visual và feature đạt; PDF mẫu tạo lại. Màu theme và bóng nhòe vẫn chưa được hỗ trợ đầy đủ.
+
+## Màu viền ảnh VML — 03/12/2026
+
+- Viền ảnh VML nay dùng cùng bộ phân giải tên màu và RGB với hình. Kiểm thử PDF xác nhận `red` thất bại trước sửa và đạt sau sửa, trong khi `#FF0000` tiếp tục đạt.
+- `go test -count=1 ./...`, `go vet ./...` và các kiểm thử HTTP agreement, agreement visual, feature đạt; PDF mẫu được tạo lại. Màu theme và các hiệu ứng Word phức tạp vẫn cần hỗ trợ và kiểm chứng thêm.
+
+## Thuộc tính đường kẻ VML — 03/12/2026
+
+- Đường kẻ VML nay dùng màu và độ dày được khai báo, không vẽ nếu `stroked="f"`; trước đây luôn vẽ đường đen 0,5 pt. Đơn vị độ dày dùng chung bộ đọc VML (pt, in, mm, cm); giá trị không khai báo giữ mặc định cũ. Hai kiểm thử PDF tái hiện lỗi trước sửa và đạt sau sửa.
+- `go test -count=1 ./...`, `go vet ./...`, các kiểm thử HTTP agreement, agreement visual và feature đạt; PDF mẫu được tạo lại. Nét đứt, đầu mũi tên, bóng đường kẻ và các hiệu ứng Word khác vẫn cần kiểm tra và hỗ trợ.
+
+## Nét đứt VML — 03/12/2026
+
+- Đọc `stroke dashstyle`, hỗ trợ các tên nét đứt thông dụng và dãy số chẵn, nhân độ dài theo độ dày viền như [tài liệu Microsoft](https://learn.microsoft.com/en-us/windows/win32/vml/msdn-online-vml-dashstyle-attribute); áp dụng cho đường và viền hình, sau đó khôi phục nét liền. Kiểm thử PDF kiểm tra kiểu `dash` và mẫu số tự chọn. Dấu chấm ngắn dùng xấp xỉ; end cap và mọi kiểu viền chưa được tái hiện đầy đủ.
+- `go test -count=1 ./...`, `go vet ./...`, các kiểm thử HTTP agreement, agreement visual và feature đạt; PDF mẫu được tạo lại. Chưa đối chiếu nét đứt với Microsoft Word.
+
+## Đầu nét và dấu chấm VML — 03/12/2026
+
+- Đọc `stroke endcap` và áp dụng đầu nét `round`/`square`, khôi phục về đầu phẳng sau khi vẽ; với đầu tròn, chấm ngắn dùng đoạn bằng 0 để PDF tạo dấu chấm tròn, theo [mô tả VML](https://learn.microsoft.com/en-us/windows/win32/vml/msdn-online-vml-dashstyle-attribute). Test PDF kiểm tra đầu tròn, mẫu dấu chấm và khôi phục trạng thái.
+- `go test -count=1 ./...`, `go vet ./...` và kiểm thử HTTP agreement, agreement visual, feature đạt; PDF mẫu tạo lại. Chưa so sánh đầu nét với Microsoft Word, và các hiệu ứng nét khác vẫn có giới hạn.

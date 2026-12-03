@@ -33,3 +33,5 @@ python3 tests/feature_http.py http://localhost:3000
 Kiểm thử tài liệu `mau-bien-ban-thoa-thuan.docx` kiểm tra hai trang, nội dung và tọa độ mọi từ được Poppler trích xuất theo bản đối chiếu LibreOffice dùng font nhúng, cùng một số mốc bảng phí, header, chữ ký và đường chấm. Kiểm thử ảnh so sánh hình ảnh đơn sắc từng trang ở 100 dpi, cho phép sai lệch nhỏ ở vị trí và số điểm ảnh. Tài liệu thử nhiều tính năng được kiểm tra số trang, hướng trang, header/footer, footnote và nội dung emoji. Các kiểm thử này không xác minh màu sắc hoặc thứ tự trích xuất và không đảm bảo mọi chi tiết của mọi DOCX giống bản gốc.
 
 Kiểm thử crop tạo một biến thể DOCX có ảnh cắt bốn cạnh và đối chiếu vùng ảnh qua API với bản LibreOffice cùng font ở 100 dpi.
+
+Bóng đổ VML của một số hình cơ bản được vẽ theo độ lệch, màu RGB và độ mờ; bóng hiện có cạnh cứng, chưa hỗ trợ độ nhòe hoặc đầy đủ các hiệu ứng DrawingML/VML. Màu RGB và các tên màu thông dụng của nền, viền và bóng hình VML được ánh xạ; màu theo theme chưa được hỗ trợ đầy đủ.

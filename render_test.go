@@ -250,25 +250,29 @@ func TestDrawingMLVerticalFlipKeepsCropPosition(t *testing.T) {
 }
 
 func TestVMLImageBorderUsesShapeStroke(t *testing.T) {
-	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><shape style="width:50pt;height:25pt" strokecolor="#FF0000" strokeweight="2pt"><imagedata id="logo"/></shape></pict></r></p>`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := parseParagraph(node, 0, nil)
-	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130}
-	for i := range p.Runs {
-		if p.Runs[i].ImageID == "logo" {
-			p.Runs[i].ImageData, p.Runs[i].ImageType = png, "PNG"
-		}
-	}
-	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
-	pdf, err := renderDOCX(context.Background(), doc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stream := pdfTextStreams(t, pdf)
-	if !bytes.Contains(stream, []byte("1.000 0.000 0.000 RG")) || !bytes.Contains(stream, []byte("2.00 w")) || !bytes.Contains(stream, []byte(" re S")) {
-		t.Fatalf("image stroke missing: %s", stream)
+	for _, color := range []string{"#FF0000", "red"} {
+		t.Run(color, func(t *testing.T) {
+			node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><shape style="width:50pt;height:25pt" strokecolor="` + color + `" strokeweight="2pt"><imagedata id="logo"/></shape></pict></r></p>`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := parseParagraph(node, 0, nil)
+			png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130}
+			for i := range p.Runs {
+				if p.Runs[i].ImageID == "logo" {
+					p.Runs[i].ImageData, p.Runs[i].ImageType = png, "PNG"
+				}
+			}
+			doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+			pdf, err := renderDOCX(context.Background(), doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := pdfTextStreams(t, pdf)
+			if !bytes.Contains(stream, []byte("1.000 0.000 0.000 RG")) || !bytes.Contains(stream, []byte("2.00 w")) || !bytes.Contains(stream, []byte(" re S")) {
+				t.Fatalf("image stroke missing: %s", stream)
+			}
+		})
 	}
 }
 
@@ -1515,6 +1519,74 @@ func TestVMLFallbackRectangleIsRendered(t *testing.T) {
 	}
 }
 
+func TestVMLShapeShadowRendersBehindShape(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><rect style="margin-left:10pt;margin-top:5pt;width:60pt;height:30pt" fillcolor="#4472c4" stroked="f"><shadow on="t" color="black" opacity="26214f" offset="2pt,3pt"/></rect></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	shadow := bytes.Index(stream, []byte("32.00 222.00 60.00 -30.00 re f"))
+	shape := bytes.Index(stream, []byte("0.267 0.447 0.769 rg"))
+	if shadow < 0 || shape <= shadow || !bytes.Contains(pdf, []byte("/ca 0.400")) {
+		t.Fatalf("expected translucent shadow before blue shape: %s", stream)
+	}
+}
+
+func TestVMLShadowOffsetAndDisabledShadow(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><pict><rect style="width:20pt;height:20pt"><shadow on="t" offset="25.4mm,-1cm" opacity="0.5"/></rect></pict><pict><rect style="width:20pt;height:20pt"><shadow on="f"/></rect></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	if len(p.Shapes) != 2 || p.Shapes[0].Shadow == nil || p.Shapes[1].Shadow != nil {
+		t.Fatalf("shapes: %+v", p.Shapes)
+	}
+	s := p.Shapes[0].Shadow
+	if math.Abs(s.OffsetX-72) > 0.001 || math.Abs(s.OffsetY+72/2.54) > 0.001 || s.Opacity != 0.5 {
+		t.Fatalf("shadow: %+v", s)
+	}
+}
+
+func TestVMLShadowUsesNamedColor(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><rect style="width:40pt;height:20pt" fillcolor="#4472c4"><shadow on="t" color="red" opacity="0.5"/></rect></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte("1.000 0.000 0.000 rg")) {
+		t.Fatalf("red shadow missing: %s", stream)
+	}
+}
+
+func TestShapeOnlyParagraphRendersShape(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><pict><rect style="width:40pt;height:20pt" fillcolor="#4472c4" stroked="f"/></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	textParagraph := docParagraph{Runs: []docRun{{Text: "Following paragraph"}}}
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}, {Paragraph: &textParagraph}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(pdfTextStreams(t, pdf), []byte("0.267 0.447 0.769 rg")) {
+		t.Fatal("shape-only paragraph did not render its shape")
+	}
+}
+
 func TestMultipleVMLShapesInOneRunAreRendered(t *testing.T) {
 	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><rect style="margin-left:10pt;width:40pt;height:20pt" fillcolor="#FF0000" stroked="f"/></pict><pict><rect style="margin-left:60pt;width:40pt;height:20pt" fillcolor="#0000FF" stroked="f"/></pict></r></p>`))
 	if err != nil {
@@ -1557,6 +1629,117 @@ func TestVMLShapeUsesStrokeAndTransparentFill(t *testing.T) {
 	stream := pdfTextStreams(t, pdf)
 	if !bytes.Contains(stream, []byte("1.000 0.000 0.000 RG")) || !bytes.Contains(stream, []byte("2.50 w")) || !bytes.Contains(stream, []byte(" re S")) {
 		t.Fatalf("expected unfilled red rectangle with 2.5 pt border, got %s", stream)
+	}
+}
+
+func TestVMLShapeUsesNamedFillAndStroke(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><rect style="width:60pt;height:30pt" fillcolor="red" strokecolor="blue"/></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte("1.000 0.000 0.000 rg")) || !bytes.Contains(stream, []byte("0.000 0.000 1.000 RG")) {
+		t.Fatalf("expected red fill and blue stroke: %s", stream)
+	}
+}
+
+func TestVMLLineUsesDeclaredStroke(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><shape type="#_x0000_t32" style="width:60pt;height:10pt" strokecolor="red" strokeweight="2pt"/></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	if !bytes.Contains(stream, []byte("1.000 0.000 0.000 RG")) || !bytes.Contains(stream, []byte("2.00 w")) || !bytes.Contains(stream, []byte(" l S")) {
+		t.Fatalf("expected red, 2 pt line: %s", stream)
+	}
+}
+
+func TestVMLLineWithDisabledStrokeIsNotDrawn(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><shape type="#_x0000_t32" style="width:60pt;height:10pt" stroked="f"/></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(pdfTextStreams(t, pdf), []byte(" l S")) {
+		t.Fatal("line with disabled stroke was drawn")
+	}
+}
+
+func TestVMLLineDashStyleIsScaledAndReset(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><shape type="#_x0000_t32" style="width:60pt;height:10pt" strokeweight="2pt"><stroke dashstyle="dash"/></shape></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	start := bytes.Index(stream, []byte("[8.00 4.00] 0.00 d"))
+	line := bytes.Index(stream, []byte(" l S"))
+	reset := bytes.Index(stream, []byte("[] 0.00 d"))
+	if start < 0 || line < start || reset < line {
+		t.Fatalf("expected scaled dash and reset around line: %s", stream)
+	}
+}
+
+func TestVMLShapeCustomDashStyle(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><rect style="width:60pt;height:20pt" strokeweight="2pt"><stroke dashstyle="3 1"/></rect></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	start := bytes.Index(stream, []byte("[6.00 2.00] 0.00 d"))
+	shape := bytes.Index(stream, []byte(" re B"))
+	reset := bytes.Index(stream, []byte("[] 0.00 d"))
+	if start < 0 || shape < start || reset < shape {
+		t.Fatalf("expected custom dash around shape: %s", stream)
+	}
+}
+
+func TestVMLDottedLineUsesRoundCapsAndRestoresState(t *testing.T) {
+	node, err := parseXML(strings.NewReader(`<p><r><t>Anchor</t><pict><shape type="#_x0000_t32" style="width:60pt;height:10pt" strokeweight="2pt"><stroke dashstyle="shortdot" endcap="round"/></shape></pict></r></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parseParagraph(node, 0, nil)
+	doc := docDocument{PageWidth: 5000, PageHeight: 5000, MarginLeft: 400, MarginRight: 400, MarginTop: 400, MarginBottom: 400, Blocks: []docBlock{{Paragraph: &p}}}
+	pdf, err := renderDOCX(context.Background(), doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := pdfTextStreams(t, pdf)
+	cap := bytes.Index(stream, []byte("1 J"))
+	dash := bytes.Index(stream, []byte("[0.00 4.00] 0.00 d"))
+	line := bytes.Index(stream, []byte(" l S"))
+	reset := bytes.LastIndex(stream, []byte("0 J"))
+	if cap < 0 || dash < cap || line < dash || reset < line {
+		t.Fatalf("expected round dots and reset: %s", stream)
 	}
 }
 
@@ -2778,5 +2961,55 @@ func TestTableRowBorderAllowanceAccountsForOpposingCellBorders(t *testing.T) {
 		if got := tableRowBorderAllowance(&table, i); got != 2 {
 			t.Errorf("row %d allowance = %v, want 2", i, got)
 		}
+	}
+}
+
+func TestTableRowBorderAllowanceDoesNotMergeOrphanContinuations(t *testing.T) {
+	table := docTable{BorderEdges: map[string]docBorder{
+		"insideH": {Enabled: true, Size: 32},
+	}, Rows: []docRow{
+		{Cells: []docCell{{Span: 1, VMerge: "continue"}}},
+		{Cells: []docCell{{Span: 1, VMerge: "continue"}}},
+	}}
+	for i := range table.Rows {
+		if got := tableRowBorderAllowance(&table, i); got != 2 {
+			t.Errorf("row %d allowance = %v, want 2 for the visible shared border", i, got)
+		}
+	}
+}
+
+func TestTableRowBorderAllowanceSuppressesActiveMergeBoundary(t *testing.T) {
+	table := docTable{BorderEdges: map[string]docBorder{
+		"insideH": {Enabled: true, Size: 32},
+	}, Rows: []docRow{
+		{Cells: []docCell{{Span: 1, VMerge: "restart"}}},
+		{Cells: []docCell{{Span: 1, VMerge: "continue"}}},
+		{Cells: []docCell{{Span: 1, VMerge: "continue"}}},
+	}}
+	for i := range table.Rows {
+		if got := tableRowBorderAllowance(&table, i); got != 0 {
+			t.Errorf("row %d allowance = %v, want 0 for a suppressed merge boundary", i, got)
+		}
+	}
+}
+
+func TestTableRowBorderAllowanceIncludesInheritedMergeBottom(t *testing.T) {
+	table := docTable{Rows: []docRow{
+		{Cells: []docCell{{Span: 1, VMerge: "restart", BorderEdges: map[string]docBorder{"bottom": {Enabled: true, Size: 32}}}}},
+		{Cells: []docCell{{Span: 1, VMerge: "continue"}}},
+	}}
+	if got := tableRowBorderAllowance(&table, 1); got != 2 {
+		t.Fatalf("last row allowance = %v, want 2 for the inherited bottom border", got)
+	}
+	// The last cell's own declaration takes precedence over the restart cell.
+	table.Rows[1].Cells[0].BorderEdges = map[string]docBorder{"bottom": {Style: "nil"}}
+	if got := tableRowBorderAllowance(&table, 1); got != 0 {
+		t.Fatalf("last row allowance with explicit nil = %v, want 0", got)
+	}
+	// An orphan continuation must not inherit an unrelated cell's border.
+	table.Rows[1].Cells[0].BorderEdges = nil
+	table.Rows[0].Cells[0].VMerge = ""
+	if got := tableRowBorderAllowance(&table, 1); got != 2 {
+		t.Fatalf("unmerged last row allowance = %v, want 2 for the shared border", got)
 	}
 }

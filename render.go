@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-pdf/fpdf"
 	"github.com/rivo/uniseg"
+	"golang.org/x/image/colornames"
 )
 
 //go:embed fonts/*.ttf
@@ -890,11 +891,7 @@ func (r *documentRenderer) drawImage(name string, opts fpdf.ImageOptions, x, y, 
 		r.pdf.ClipEnd()
 	}
 	if stroke != nil {
-		color := strings.TrimPrefix(strings.Split(strings.TrimSpace(stroke.Color), " ")[0], "#")
-		value, err := strconv.ParseUint(color, 16, 24)
-		if err != nil || len(color) != 6 {
-			value = 0
-		}
+		value := vmlColor(stroke.Color, 0)
 		r.pdf.SetDrawColor(int(value>>16), int(value>>8&255), int(value&255))
 		r.pdf.SetLineWidth(stroke.Width)
 		r.pdf.Rect(x, y, width, height, "D")
@@ -990,6 +987,84 @@ func (r *documentRenderer) addLink(link string, x, y, width, height float64) {
 func (r *documentRenderer) drawParagraph(p docParagraph, x, y, width float64, breakPages bool) float64 {
 	return r.drawParagraphRange(p, x, y, width, breakPages, math.Inf(-1), math.Inf(1))
 }
+func (r *documentRenderer) drawShapeOutline(kind string, sx, sy, w, h float64, style string) {
+	switch kind {
+	case "rect":
+		r.pdf.Rect(sx, sy, w, h, style)
+	case "roundTop":
+		r.pdf.RoundedRect(sx, sy, w, h, math.Min(w, h)*0.167, "12", style)
+	case "smiley":
+		r.pdf.Ellipse(sx+w/2, sy+h/2, w/2, h/2, 0, style)
+	case "triangle":
+		r.pdf.Polygon([]fpdf.PointType{{X: sx + w/2, Y: sy}, {X: sx + w, Y: sy + h}, {X: sx, Y: sy + h}}, style)
+	case "diamond":
+		r.pdf.Polygon([]fpdf.PointType{{X: sx + w/2, Y: sy}, {X: sx + w, Y: sy + h/2}, {X: sx + w/2, Y: sy + h}, {X: sx, Y: sy + h/2}}, style)
+	case "arrow":
+		r.pdf.Polygon([]fpdf.PointType{{X: sx, Y: sy + h/4}, {X: sx + w*0.65, Y: sy + h/4}, {X: sx + w*0.65, Y: sy}, {X: sx + w, Y: sy + h/2}, {X: sx + w*0.65, Y: sy + h}, {X: sx + w*0.65, Y: sy + h*0.75}, {X: sx, Y: sy + h*0.75}}, style)
+	}
+}
+func vmlColor(s string, fallback uint64) uint64 {
+	color := strings.ToLower(strings.TrimPrefix(strings.Split(strings.TrimSpace(s), " ")[0], "#"))
+	if value, err := strconv.ParseUint(color, 16, 24); err == nil && len(color) == 6 {
+		return value
+	}
+	if named, ok := colornames.Map[color]; ok {
+		return uint64(named.R)<<16 | uint64(named.G)<<8 | uint64(named.B)
+	}
+	return fallback
+}
+func vmlDashPattern(style string, width float64, cap string) []float64 {
+	var units []float64
+	dot := 0.1
+	if strings.EqualFold(cap, "round") {
+		dot = 0
+	}
+	switch strings.ToLower(strings.TrimSpace(style)) {
+	case "shortdash":
+		units = []float64{2, 2}
+	case "shortdot":
+		units = []float64{dot, 2}
+	case "shortdashdot":
+		units = []float64{2, 2, dot, 2}
+	case "shortdashdotdot":
+		units = []float64{2, 2, dot, 2, dot, 2}
+	case "dot":
+		units = []float64{1, 2}
+	case "dash":
+		units = []float64{4, 2}
+	case "longdash":
+		units = []float64{8, 2}
+	case "dashdot":
+		units = []float64{4, 2, 1, 2}
+	case "longdashdot":
+		units = []float64{8, 2, 1, 2}
+	case "longdashdotdot":
+		units = []float64{8, 2, 1, 2, 1, 2}
+	case "", "solid":
+		return nil
+	default:
+		fields := strings.Fields(style)
+		if len(fields) < 2 || len(fields)%2 != 0 {
+			return nil
+		}
+		for _, field := range fields {
+			value, err := strconv.ParseFloat(field, 64)
+			if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 10000 {
+				return nil
+			}
+			units = append(units, value)
+		}
+	}
+	positive := false
+	for i, value := range units {
+		units[i] = value * width
+		positive = positive || value > 0
+	}
+	if !positive {
+		return nil
+	}
+	return units
+}
 func (r *documentRenderer) drawParagraphRange(p docParagraph, x, y, width float64, breakPages bool, clipTop, clipBottom float64) float64 {
 	if p.PageBreakBefore && breakPages {
 		r.newPage()
@@ -1006,51 +1081,87 @@ func (r *documentRenderer) drawParagraphRange(p docParagraph, x, y, width float6
 				if shape.NoStroke && shape.NoFill {
 					continue
 				}
-				color := strings.TrimPrefix(strings.Split(strings.TrimSpace(shape.Fill), " ")[0], "#")
-				value, err := strconv.ParseUint(color, 16, 24)
-				if err != nil || len(color) != 6 {
-					value = 0xffffff
-				}
-				r.pdf.SetFillColor(int(value>>16), int(value>>8&255), int(value&255))
-				stroke := strings.TrimPrefix(strings.Split(strings.TrimSpace(shape.Stroke), " ")[0], "#")
-				if value, err := strconv.ParseUint(stroke, 16, 24); err == nil && len(stroke) == 6 {
+				sx, sy, w, h := x+shape.Left, anchorY+shape.Top, shape.Width, shape.Height
+				if shadow := shape.Shadow; shadow != nil && shadow.Opacity > 0 {
+					value := vmlColor(shadow.Color, 0)
+					r.pdf.SetFillColor(int(value>>16), int(value>>8&255), int(value&255))
 					r.pdf.SetDrawColor(int(value>>16), int(value>>8&255), int(value&255))
-				} else {
-					r.pdf.SetDrawColor(0, 0, 0)
+					r.pdf.SetAlpha(shadow.Opacity, "Normal")
+					shadowStyle := "F"
+					if shape.NoFill {
+						shadowStyle = "D"
+						lineWidth := shape.StrokeWidth
+						if lineWidth <= 0 {
+							lineWidth = 0.75
+						}
+						r.pdf.SetLineWidth(lineWidth)
+					}
+					r.drawShapeOutline(shape.Kind, sx+shadow.OffsetX, sy+shadow.OffsetY, w, h, shadowStyle)
+					r.pdf.SetAlpha(1, "Normal")
 				}
+				value := vmlColor(shape.Fill, 0xffffff)
+				r.pdf.SetFillColor(int(value>>16), int(value>>8&255), int(value&255))
+				value = vmlColor(shape.Stroke, 0)
+				r.pdf.SetDrawColor(int(value>>16), int(value>>8&255), int(value&255))
 				strokeWidth := shape.StrokeWidth
 				if strokeWidth <= 0 {
 					strokeWidth = 0.75
 				}
 				r.pdf.SetLineWidth(strokeWidth)
+				cap := strings.ToLower(shape.EndCap)
+				if cap == "round" || cap == "square" {
+					r.pdf.SetLineCapStyle(cap)
+				}
+				pattern := vmlDashPattern(shape.DashStyle, strokeWidth, cap)
+				if len(pattern) > 0 && !shape.NoStroke {
+					r.pdf.SetDashPattern(pattern, 0)
+				}
 				style := "FD"
 				if shape.NoStroke {
 					style = "F"
 				} else if shape.NoFill {
 					style = "D"
 				}
-				sx, sy, w, h := x+shape.Left, anchorY+shape.Top, shape.Width, shape.Height
-				switch shape.Kind {
-				case "rect":
-					r.pdf.Rect(sx, sy, w, h, style)
-				case "roundTop":
-					r.pdf.RoundedRect(sx, sy, w, h, math.Min(w, h)*0.167, "12", style)
-				case "smiley":
-					r.pdf.Ellipse(sx+w/2, sy+h/2, w/2, h/2, 0, style)
+				r.drawShapeOutline(shape.Kind, sx, sy, w, h, style)
+				if len(pattern) > 0 && !shape.NoStroke {
+					r.pdf.SetDashPattern(nil, 0)
+				}
+				if cap == "round" || cap == "square" {
+					r.pdf.SetLineCapStyle("butt")
+				}
+				if shape.Kind == "smiley" {
 					r.pdf.Ellipse(sx+w*0.34, sy+h*0.36, w*0.05, h*0.055, 0, "D")
 					r.pdf.Ellipse(sx+w*0.66, sy+h*0.36, w*0.05, h*0.055, 0, "D")
 					r.pdf.Curve(sx+w*0.22, sy+h*0.68, sx+w*0.50, sy+h*0.93, sx+w*0.78, sy+h*0.68, "D")
-				case "triangle":
-					r.pdf.Polygon([]fpdf.PointType{{X: sx + w/2, Y: sy}, {X: sx + w, Y: sy + h}, {X: sx, Y: sy + h}}, style)
-				case "diamond":
-					r.pdf.Polygon([]fpdf.PointType{{X: sx + w/2, Y: sy}, {X: sx + w, Y: sy + h/2}, {X: sx + w/2, Y: sy + h}, {X: sx, Y: sy + h/2}}, style)
-				case "arrow":
-					r.pdf.Polygon([]fpdf.PointType{{X: sx, Y: sy + h/4}, {X: sx + w*0.65, Y: sy + h/4}, {X: sx + w*0.65, Y: sy}, {X: sx + w, Y: sy + h/2}, {X: sx + w*0.65, Y: sy + h}, {X: sx + w*0.65, Y: sy + h*0.75}, {X: sx, Y: sy + h*0.75}}, style)
 				}
 				continue
 			}
-			r.pdf.SetLineWidth(0.5)
+			if shape.NoStroke {
+				continue
+			}
+			value := vmlColor(shape.Stroke, 0)
+			r.pdf.SetDrawColor(int(value>>16), int(value>>8&255), int(value&255))
+			lineWidth := shape.StrokeWidth
+			if lineWidth <= 0 {
+				lineWidth = 0.5
+			}
+			r.pdf.SetLineWidth(lineWidth)
+			cap := strings.ToLower(shape.EndCap)
+			if cap == "round" || cap == "square" {
+				r.pdf.SetLineCapStyle(cap)
+			}
+			pattern := vmlDashPattern(shape.DashStyle, lineWidth, cap)
+			if len(pattern) > 0 {
+				r.pdf.SetDashPattern(pattern, 0)
+			}
 			r.pdf.Line(x+shape.Left, anchorY+shape.Top, x+shape.Left+shape.Width, anchorY+shape.Top+shape.Height)
+			if len(pattern) > 0 {
+				r.pdf.SetDashPattern(nil, 0)
+			}
+			if cap == "round" || cap == "square" {
+				r.pdf.SetLineCapStyle("butt")
+			}
+			r.pdf.SetDrawColor(0, 0, 0)
 		}
 	}
 	lines := r.lines(p, width)
@@ -1479,17 +1590,46 @@ func (r *documentRenderer) tableRowLayout(t *docTable, row *docRow, x float64) (
 	return cells, height
 }
 func tableRowBorderAllowance(t *docTable, index int) float64 {
-	width := func(tableEdge, cellEdge string) float64 {
+	// Continuations only form a merge when a matching restart can be traced
+	// through every preceding row, just as in planTableRows.
+	mergeStart := func(row, column, span int) *docCell {
+		for row >= 0 {
+			position := t.Rows[row].Before
+			found := false
+			for i := range t.Rows[row].Cells {
+				cell := &t.Rows[row].Cells[i]
+				if position == column && cell.Span == span {
+					found = true
+					if cell.VMerge == "restart" {
+						return cell
+					}
+					if cell.VMerge != "continue" {
+						return nil
+					}
+					break
+				}
+				position += cell.Span
+			}
+			if !found {
+				return nil
+			}
+			row--
+		}
+		return nil
+	}
+	width := func(boundary int) float64 {
+		tableEdge := "insideH"
+		if boundary == 0 {
+			tableEdge = "top"
+		} else if boundary == len(t.Rows) {
+			tableEdge = "bottom"
+		}
 		fallback, ok := t.BorderEdges[tableEdge]
 		if !ok {
 			fallback = docBorder{Enabled: t.BorderDefault || (t.BorderEdges == nil && t.Borders), Size: 4}
 		}
 		maxWidth := 0.0
-		for _, cell := range t.Rows[index].Cells {
-			border, exists := cell.BorderEdges[cellEdge]
-			if !exists {
-				border = fallback
-			}
+		measure := func(border docBorder) {
 			if border.Enabled {
 				lineWidth := float64(border.Size) / 8
 				if lineWidth <= 0 {
@@ -1498,16 +1638,58 @@ func tableRowBorderAllowance(t *docTable, index int) float64 {
 				maxWidth = math.Max(maxWidth, lineWidth)
 			}
 		}
+		if boundary == 0 || boundary == len(t.Rows) {
+			row, side := 0, "top"
+			if boundary != 0 {
+				row, side = len(t.Rows)-1, "bottom"
+			}
+			column := t.Rows[row].Before
+			for _, cell := range t.Rows[row].Cells {
+				border, exists := cell.BorderEdges[side]
+				if !exists && cell.VMerge == "continue" {
+					if start := mergeStart(row, column, cell.Span); start != nil {
+						border, exists = start.BorderEdges[side]
+					}
+				}
+				if !exists {
+					border = fallback
+				}
+				measure(border)
+				column += cell.Span
+			}
+			return maxWidth
+		}
+		upper, lower := t.Rows[boundary-1], t.Rows[boundary]
+		lowerStart := lower.Before
+		for _, below := range lower.Cells {
+			lowerEnd := lowerStart + below.Span
+			upperStart := upper.Before
+			covered := 0
+			for _, above := range upper.Cells {
+				upperEnd := upperStart + above.Span
+				left, right := max(lowerStart, upperStart), min(lowerEnd, upperEnd)
+				if right > left {
+					covered += right - left
+					if !(below.VMerge == "continue" && lowerStart == upperStart && lowerEnd == upperEnd && mergeStart(boundary-1, upperStart, above.Span) != nil) {
+						a, hasA := below.BorderEdges["top"]
+						b, hasB := above.BorderEdges["bottom"]
+						measure(resolveCellBorder(a, hasA, b, hasB, fallback))
+					}
+				}
+				upperStart = upperEnd
+			}
+			if covered < below.Span {
+				border, exists := below.BorderEdges["top"]
+				if !exists {
+					border = fallback
+				}
+				measure(border)
+			}
+			lowerStart = lowerEnd
+		}
 		return maxWidth
 	}
-	top, bottom := "insideH", "insideH"
-	if index == 0 {
-		top = "top"
-	}
-	if index == len(t.Rows)-1 {
-		bottom = "bottom"
-	}
-	return (width(top, "top") + width(bottom, "bottom")) / 2
+	return (width(index) + width(index+1)) / 2
 }
 func (r *documentRenderer) planTableRows(t *docTable, x float64) []tableRowPlan {
 	plans := make([]tableRowPlan, len(t.Rows))

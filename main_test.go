@@ -75,3 +75,32 @@ func TestAgreementHTTPConversion(t *testing.T) {
 		t.Fatalf("response %d %s", out.Code, out.Body.String())
 	}
 }
+
+func TestUploadLimitIncludesExtraMultipartFields(t *testing.T) {
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile("file", "test.docx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = part.Write([]byte("docx")); err != nil {
+		t.Fatal(err)
+	}
+	field, err := form.CreateFormField("extra")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = field.Write(bytes.Repeat([]byte("x"), 16384)); err != nil {
+		t.Fatal(err)
+	}
+	if err = form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/convert", &body)
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	out := httptest.NewRecorder()
+	newServer(fakeConverter{}, 8192, 1).ServeHTTP(out, req)
+	if out.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413: %s", out.Code, out.Body.String())
+	}
+}

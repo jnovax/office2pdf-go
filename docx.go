@@ -144,10 +144,19 @@ func vmlPoints(s string) float64 {
 	if strings.HasSuffix(s, "in") {
 		factor = 72
 		s = strings.TrimSuffix(s, "in")
+	} else if strings.HasSuffix(s, "mm") {
+		factor = 72 / 25.4
+		s = strings.TrimSuffix(s, "mm")
+	} else if strings.HasSuffix(s, "cm") {
+		factor = 72 / 2.54
+		s = strings.TrimSuffix(s, "cm")
 	} else {
 		s = strings.TrimSuffix(s, "pt")
 	}
-	v, _ := strconv.ParseFloat(s, 64)
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
 	return v * factor
 }
 
@@ -214,8 +223,14 @@ type docRun struct {
 type docShape struct {
 	Left, Top, Width, Height float64
 	Kind, Fill, Stroke       string
+	DashStyle, EndCap        string
 	StrokeWidth              float64
 	NoStroke, NoFill         bool
+	Shadow                   *shapeShadow
+}
+type shapeShadow struct {
+	OffsetX, OffsetY, Opacity float64
+	Color                     string
 }
 type docBorder struct {
 	Style       string
@@ -874,9 +889,27 @@ func parseParagraphWithTableStyle(n *xmlNode, defaultAfter int, styles map[strin
 				}
 				if shape != nil && kind != "" {
 					vals := vmlStyle(shape.attr("style"))
-					strokeWidth, _ := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(shape.attr("strokeweight")), "pt"), 64)
+					strokeWidth := vmlPoints(shape.attr("strokeweight"))
 					isFalse := func(value string) bool { return value == "f" || value == "false" || value == "0" }
-					p.Shapes = append(p.Shapes, docShape{Left: vmlPoints(vals["margin-left"]), Top: vmlPoints(vals["margin-top"]), Width: vmlPoints(vals["width"]), Height: vmlPoints(vals["height"]), Kind: kind, Fill: shape.attr("fillcolor"), Stroke: shape.attr("strokecolor"), StrokeWidth: strokeWidth, NoStroke: isFalse(shape.attr("stroked")), NoFill: isFalse(shape.attr("filled"))})
+					s := docShape{Left: vmlPoints(vals["margin-left"]), Top: vmlPoints(vals["margin-top"]), Width: vmlPoints(vals["width"]), Height: vmlPoints(vals["height"]), Kind: kind, Fill: shape.attr("fillcolor"), Stroke: shape.attr("strokecolor"), StrokeWidth: strokeWidth, NoStroke: isFalse(shape.attr("stroked")), NoFill: isFalse(shape.attr("filled"))}
+					s.DashStyle = shape.child("stroke").attr("dashstyle")
+					s.EndCap = shape.child("stroke").attr("endcap")
+					if shadow := shape.child("shadow"); shadow != nil && !isFalse(shadow.attr("on")) {
+						s.Shadow = &shapeShadow{OffsetX: 2, OffsetY: 2, Opacity: 1, Color: shadow.attr("color")}
+						if parts := strings.Split(shadow.attr("offset"), ","); len(parts) == 2 {
+							s.Shadow.OffsetX, s.Shadow.OffsetY = vmlPoints(parts[0]), vmlPoints(parts[1])
+						}
+						if opacity := shadow.attr("opacity"); opacity != "" {
+							value, err := strconv.ParseFloat(strings.TrimSuffix(opacity, "f"), 64)
+							if err == nil && !math.IsNaN(value) && !math.IsInf(value, 0) {
+								if strings.HasSuffix(opacity, "f") {
+									value /= 65536
+								}
+								s.Shadow.Opacity = math.Max(0, math.Min(1, value))
+							}
+						}
+					}
+					p.Shapes = append(p.Shapes, s)
 				}
 			}
 			return
